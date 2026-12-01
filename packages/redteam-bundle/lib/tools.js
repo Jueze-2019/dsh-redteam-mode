@@ -1580,7 +1580,7 @@ export function apply(ctx, config = {}) {
 
   registerTool(withStructuredErrors(defineTool({
     name: 'redteam_tunnel_add',
-    description: '登记一条内网隧道。**打进内网必须先用技能 suo5-tunnel 通过 WebShell/HTTP 建 socks5（kind=suo5）**；没有隧道就不要手搓内网探测脚本。listen 写本机可用地址（如 127.0.0.1:1080），reach 写它能到达的网段。登记后扫描器可直接 -socks5 <listen>。\n\n**红线：自己的 VPS / 自己配置的服务器不算隧道。** 只在你自己服务器上开的 socks5、frp 服务端、代理，没有碰到目标，**不算跨越靶标边界、不算边界突破或内网突破**（这类填 entry_kind=self-only，会被标成"不算突破"）。**必须说清目标侧的那一端**：\n· target-outbound — 目标主动连出到我方（**自己服务器收目标反弹 shell**、目标上跑 frp/Stowaway 客户端）；\n· target-http — 经目标 WebShell/HTTP 通道（suo5、Neo-ReGeorg、reGeorg）；\n· target-agent — 经目标已控进程/会话转发（SSH -R 由目标发起等）。',
+    description: '登记一条内网隧道。**打进内网必须先用技能 suo5-tunnel 通过 WebShell/HTTP 建 socks5（kind=suo5）**；没有隧道就不要手搓内网探测脚本。listen 写本机可用地址（如 127.0.0.1:1080），reach 写它能到达的网段。登记后扫描器可直接 -socks5 <listen>。\n\n**认证是硬要求：**frp 必须 auth_mode=token，ssh-r 必须 key，公网/非回环的 suo5/chisel/socks5 必须 basic；认证信息先 redteam_credential_add，再把凭据引用填 auth_ref。回环监听可以 auth_mode=none。\n\n**红线：自己的 VPS / 自己配置的服务器不算隧道。** 只在你自己服务器上开的 socks5、frp 服务端、代理，没有碰到目标，**不算跨越靶标边界、不算边界突破或内网突破**（这类填 entry_kind=self-only，会被标成"不算突破"）。**必须说清目标侧的那一端**：\n· target-outbound — 目标主动连出到我方（**自己服务器收目标反弹 shell**、目标上跑 frp/Stowaway 客户端）；\n· target-http — 经目标 WebShell/HTTP 通道（suo5、Neo-ReGeorg、reGeorg）；\n· target-agent — 经目标已控进程/会话转发（SSH -R 由目标发起等）。',
     parameters: {
       engagement: { type: 'string' },
       agent: AGENT_PARAM,
@@ -1589,6 +1589,8 @@ export function apply(ctx, config = {}) {
       entry: { type: 'string', description: '入口：WebShell URL / 跳板机 / 命令' },
       reach: { type: 'string', description: '可达网段，例如 10.0.0.0/8' },
       entry_kind: { type: 'string', description: '【重要】通道的目标侧那一端是什么：target-outbound（目标反弹 shell 到我方/目标上跑 frp 客户端）| target-http（经目标 WebShell 的 suo5/Neo-ReGeorg）| target-agent（经目标已控进程转发）| self-only（只在自己 VPS/自建服务器上，**不算突破**）' },
+      auth_mode: { type: 'string', enum: ['none', 'basic', 'token', 'key'], description: '认证方式。回环监听可 none；frp 必须 token，ssh-r 必须 key，公网/非回环的 suo5/chisel/socks5 必须 basic；认证信息先 redteam_credential_add，再把引用填 auth_ref。' },
+      auth_ref: { type: 'string', description: '认证凭据引用：basic/token 必须是 redteam_credential_add 返回的凭据 ID（也接受 credential:<id>）；key 可填凭据 ID 或 runs/ 下的密钥引用。不要把明文密码/token 写进 command。' },
       webshell_id: { type: 'number', description: '由哪个 WebShell 建立' },
       asset_id: { type: 'number' },
       command: { type: 'string', description: '建立命令，便于重建' },
@@ -1606,7 +1608,7 @@ export function apply(ctx, config = {}) {
 
   registerTool(withStructuredErrors(defineTool({
     name: 'redteam_tunnel_list',
-    description: '列出已登记的内网隧道（含状态、监听地址、可达网段、entry_kind 与 legit 判定）。**legit=false 表示只在自己 VPS/自建服务器上开的通道，不算跨越靶标边界、不算突破**；legit=null 表示未声明 entry_kind。',
+    description: '列出已登记的内网隧道（含状态、监听地址、可达网段、entry_kind、auth_status 与 legit 判定）。**legit=false 表示只在自己 VPS/自建服务器上开的通道，不算跨越靶标边界、不算突破**；legit=null 表示未声明 entry_kind。',
     parameters: {
       engagement: { type: 'string' },
       status: { type: 'string', description: 'active | down | unknown' },
@@ -1629,6 +1631,8 @@ export function apply(ctx, config = {}) {
       reach: { type: 'string' },
       entry: { type: 'string', description: '入口：WebShell URL / 跳板机 / 命令' },
       entry_kind: { type: 'string', description: '补声明目标侧那一端：target-outbound | target-http | target-agent | self-only（只在自己服务器上，不算突破）' },
+      auth_mode: { type: 'string', enum: ['none', 'basic', 'token', 'key'], description: '补认证方式；active 的对外隧道必须与要求一致' },
+      auth_ref: { type: 'string', description: '认证凭据引用：basic/token 必须是 credential ID；key 可填凭据 ID 或 runs/ 引用' },
       note: { type: 'string' },
       check_note: { type: 'string' },
     },

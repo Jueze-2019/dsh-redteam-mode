@@ -4519,6 +4519,9 @@ body[data-ds-dark-theme] .rt-btn-primary{filter:none}
               h('span', { className: 'rt-sess-title', title: proxy || t.listen }, proxy || '(未填监听地址)'),
               h('span', { className: 'rt-tag rt-tag-passive' }, t.kind || 'tunnel'),
               isSuo5(t.kind) ? null : h('span', { className: 'rt-tag rt-tag-warn' }, '非 suo5 标准通道'),
+              t.auth_required && t.auth_status === 'missing'
+                ? h('span', { className: 'rt-tag rt-tag-warn', title: '对外监听未配置认证，可能被扫描到直接使用' }, '无认证')
+                : null,
               legitLabel,
               t.reach ? h('span', { className: 'rt-tag' }, '可达 ' + t.reach) : null,
             ],
@@ -4535,6 +4538,11 @@ body[data-ds-dark-theme] .rt-btn-primary{filter:none}
           h(Meta, { compact: true, className: 'rt-sess-meta', rows: [
             ['代理地址', t.listen ? h('span', { className: 'rt-mono' }, proxy) : '未填监听地址'],
             ['类型', (t.kind || 'tunnel') + (isSuo5(t.kind) ? '（标准通道）' : '')],
+            ['认证', t.auth_mode === 'none' || !t.auth_mode
+              ? (t.auth_required ? h('span', { className: 'rt-tag rt-tag-warn' }, '缺失（必须配置）') : '无需（仅本机回环）')
+              : h('span', { className: 'rt-tag ' + (t.auth_status === 'ok' ? 'rt-tag-live' : 'rt-tag-warn') },
+                  ({ basic: '用户名 / 密码', token: 'Token', key: '密钥' }[t.auth_mode] || t.auth_mode)
+                  + (t.auth_ref ? ' · ' + t.auth_ref : ''))],
             ['目标侧入口', t.entry ? h(ClampText, { text: t.entry, lines: 2, className: 'rt-http-line' }) : '未登记'],
             ['跨越边界', legitLabel],
             ['可达网段', t.reach || '未记录'],

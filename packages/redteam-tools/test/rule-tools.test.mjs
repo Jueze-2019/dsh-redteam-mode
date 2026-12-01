@@ -72,8 +72,13 @@ ok(chain.totals.serviceCappedHits >= 2 && chain.stages.some((s) => s.scored.some
 /* 隧道：自己 VPS 上的不算突破 */
 const t1 = await call('redteam_tunnel_add', { kind: 'socks5', listen: '127.0.0.1:1080', entry: 'my vps', entry_kind: 'self-only' })
 ok(t1.legit === false && /self-only/.test(t1.warning || ''), 'tunnel_add：self-only 标注不算突破并给出原因')
-const t2 = await call('redteam_tunnel_add', { kind: 'frp', listen: '127.0.0.1:1081', entry: '目标反弹到我的VPS', entry_kind: 'target-outbound' })
-ok(t2.legit === true, 'tunnel_add：目标反弹 shell 到我的服务器 → 算真隧道')
+const frpCred = await call('redteam_credential_add', { host: '127.0.0.1', username: 'frp-test', secret_type: 'token', secret_value: 'TestOnlyToken' })
+const t2 = await call('redteam_tunnel_add', { kind: 'frp', listen: '127.0.0.1:1081', entry: '目标反弹到我的VPS', entry_kind: 'target-outbound', auth_mode: 'token', auth_ref: String(frpCred.id) })
+ok(t2.legit === true && t2.auth_status === 'ok', 'tunnel_add：目标反弹 shell + token → 算真隧道且认证完整')
+const tNoAuth = await call('redteam_tunnel_add', { kind: 'frp', listen: '127.0.0.1:1089', entry: '无认证 frp', entry_kind: 'target-outbound' })
+ok(tNoAuth.ok === false && /必须配置认证/.test(tNoAuth.error || ''), 'tunnel_add：frp 无认证拒绝登记')
+const tPublicSuo5 = await call('redteam_tunnel_add', { kind: 'suo5', listen: '0.0.0.0:1088', entry: '公网 suo5', entry_kind: 'target-http' })
+ok(tPublicSuo5.ok === false && /必须配置认证/.test(tPublicSuo5.error || ''), 'tunnel_add：公网 suo5 无认证拒绝登记')
 const t3 = await call('redteam_tunnel_add', { kind: 'socks5', listen: '127.0.0.1:1082' })
 ok(t3.legit === null && /entry_kind/.test(t3.warning || ''), 'tunnel_add：未声明 entry_kind → 待确认并提示补上')
 

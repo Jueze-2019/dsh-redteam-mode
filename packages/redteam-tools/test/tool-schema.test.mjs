@@ -141,6 +141,7 @@ ok(scoreHit.parameters.points !== undefined, 'redteam_score_hit 提供 points（
 ok(scoreHit.parameters.port !== undefined, 'redteam_score_hit 提供 port 参数（服务封顶的判定粒度）')
 const tunnelAdd = byName.get('redteam_tunnel_add')
 ok(tunnelAdd.parameters.entry_kind !== undefined, 'redteam_tunnel_add 提供 entry_kind 参数')
+ok(tunnelAdd.parameters.auth_mode !== undefined && tunnelAdd.parameters.auth_ref !== undefined, 'redteam_tunnel_add 提供认证方式与凭据引用参数')
 ok(String(tunnelAdd.description).includes('不算隧道'), 'redteam_tunnel_add 仍带"自己的服务器不算隧道"红线')
 /* ── 角色白名单必须覆盖 ROLE_ORDER（让"写死 enum 漏掉 assess"不再复发）────────
    预设明确要求主会话用 redteam_role_prompt 取**资产梳理**角色的提示词写进子任务描述，

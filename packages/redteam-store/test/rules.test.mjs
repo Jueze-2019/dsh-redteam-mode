@@ -311,8 +311,9 @@ try {
   const mine = store.addTunnel(id, { kind: 'socks5', listen: '127.0.0.1:1080', entry: '我的 VPS 上开的代理', entry_kind: 'self-only' })
   ok(mine.legit === false && /self-only/.test(mine.warning || ''), 'self-only：登记成功但明确标注不算突破')
   const viaShell = store.addTunnel(id, { kind: 'suo5', listen: '127.0.0.1:1081', entry: 'http://t.example.com/upload/x.jsp', entry_kind: 'target-http' })
-  const rebound = store.addTunnel(id, { kind: 'frp', listen: '127.0.0.1:1082', entry: '目标 → 我的 VPS:7000', entry_kind: 'target-outbound' })
-  const viaAgent = store.addTunnel(id, { kind: 'ssh-r', listen: '127.0.0.1:1083', entry: '目标发起 ssh -R', entry_kind: 'target-agent' })
+  const frpCred = store.addCredential(id, { host: '127.0.0.1', username: 'frp-test', secret_type: 'token', secret_value: 'TestOnlyToken' })
+  const rebound = store.addTunnel(id, { kind: 'frp', listen: '127.0.0.1:1082', entry: '目标 → 我的 VPS:7000', entry_kind: 'target-outbound', auth_mode: 'token', auth_ref: String(frpCred.id) })
+  const viaAgent = store.addTunnel(id, { kind: 'ssh-r', listen: '127.0.0.1:1083', entry: '目标发起 ssh -R', entry_kind: 'target-agent', auth_mode: 'key', auth_ref: 'cred-test-key' })
   ok(viaShell.legit === true && rebound.legit === true && viaAgent.legit === true,
     '目标侧通道（经 WebShell / 目标连出 / 目标转发）都算真隧道')
   ok(store.addTunnel(id, { kind: 'socks5', listen: '127.0.0.1:1084', entry: '未说明' }).legit === null,

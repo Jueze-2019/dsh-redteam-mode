@@ -139,7 +139,7 @@
 1. **盘点现成资源**：`redteam_vuln_query`（confirmed）、`redteam_asset_query`（test_notes）、`redteam_sessions` / `redteam_webshell_list` / `redteam_tunnel_list` / `redteam_credential_list`；已有 WebShell/隧道/凭据能直接用就先复用。
 2. **P0：先拿能进内网的服务器权限**：优先 RCE/命令执行/上传/反序列化/SQLi 写文件，且落点能当跳板（边界/边缘、VPN/防火墙/堡垒机/运维平台、双网卡/多网卡）。**能写文件时先落加密 WebShell**（冰蝎/哥斯拉，`webshell-toolkit`），`redteam_webshell_add` 写全 url/shell_type/pass_key/privilege/secret_ref，并实测用户能连上、能执行命令；不能写/被 WAF 拦时，Linux 改走 SSH key（`lateral-movement`）或反弹 Shell，不要硬传。
    - 按路由表选会话/凭据技能：只有命令执行、需要交互会话时用会话 handler；弱口令与哈希破解用凭据技能（在线严格限流，优先离线），拿到凭据先复用。
-3. **立刻建隧道并实测进内网**：WebShell 场景优先 `suo5-tunnel`（WebShell→SOCKS5）；不适用时按路由表换隧道类型（HTTP/端口映射/TUN）。`redteam_tunnel_add` 写全 kind/listen/entry/reach/entry_kind/command，并 `redteam_session_check` 实测能访问内网目标；交付时给用户可粘贴的 `socks5://127.0.0.1:<端口>`。**进不了内网的 RCE 先记服务器权限，但不要停太久，转下一个能跳的落点。**
+3. **立刻建隧道并实测进内网**：WebShell 场景优先 `suo5-tunnel`（WebShell→SOCKS5）；不适用时按路由表换隧道类型（HTTP/端口映射/TUN）。`redteam_tunnel_add` 写全 kind/listen/entry/reach/entry_kind/auth_mode/auth_ref/command，并 `redteam_session_check` 实测能访问内网目标；**公网/非回环隧道必须认证，frp 用 token、chisel/suo5 用 basic，先 credential_add 再填 auth_ref**；交付时给用户可粘贴的 `socks5://127.0.0.1:<端口>`。**进不了内网的 RCE 先记服务器权限，但不要停太久，转下一个能跳的落点。**
 4. **P1：证明敏感数据**：按 `api-data-exfil` 用现成账号/未授权接口/数据库/备份，导出姓名/身份证/手机号等三要素 ≥1 万条；只取证明所需样本并统计总量，不拖全库；记录字段、条数、请求/命令。
 5. **P2：再做其它得分项**：可直接登录的 Web/集权/大数据/网络设备（默认口令、泄露凭据、未授权）、普通账号权限、供应链（`supply-chain`）、边界及其它；边界记分按公共段的四问，入口与落点同区只记 `internal`。
 

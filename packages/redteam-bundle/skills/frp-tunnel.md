@@ -139,6 +139,8 @@ mysql -h $REDTEAM_VPS_HOST -P 13306 -u root -p
    - `reach`：**实测可达网段**；
    - `entry_kind`：**`target-outbound`**（目标出网连我们的 frps——这是 frp 的典型形态）；
      ⛔ 只在自己 VPS 上开代理填 `self-only` → 会被标"不算突破"；
+   - `auth_mode=token`（必填，不能用 none）；
+   - `auth_ref`：`redteam_credential_add` 返回的 token 凭据 ID；
    - `command`：frps 与 frpc 两段完整命令 + 配置要点（token 脱敏）。
 2. **实测连通**：`curl --socks5-hostname $REDTEAM_VPS_HOST:1080 http://<内网目标>/`，通了才登记为 active；
    然后 `redteam_session_check` 复查。

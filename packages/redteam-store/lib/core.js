@@ -32,6 +32,7 @@ import {
   DDL, KNOWLEDGE_DDL, ASSET_FTS_DDL, POC_FTS_DDL, HAS_FTS5,
   POC_CATEGORIES, pocCategoryName, guessPocCategory,
   migrate, migrateKnowledge,
+  TUNNEL_AUTH_MODES, tunnelAuthRequirement, tunnelAuthStatus,
 } from './schema.js'
 import {
   WEBSHELL_TYPES, WEBSHELL_STATUSES, normalizeShellType, normalizeShellStatus, assertPathWithin,
@@ -55,6 +56,7 @@ export {
   migrate, migrateKnowledge,
   WEBSHELL_TYPES, WEBSHELL_STATUSES, normalizeShellType, normalizeShellStatus, assertPathWithin,
   TUNNEL_ENTRY_KINDS, tunnelIsLegit, ACCOUNT_POINT_CODES, SERVICE_CAPPED_POINT_CODES,
+  TUNNEL_AUTH_MODES, tunnelAuthRequirement, tunnelAuthStatus,
   parseTargetPort, scoreServiceKey, serviceLabel, applyScoreCaps, scoreCapReasonText,
   serviceCapReason, evaluateScoreBoard, loadScoreMeta, loadAssetNames, hitPointsOf,
   scoreMultiplierOf, SENSITIVE_DATA_MIN_ROWS, parseRowCount, formatRows,
@@ -441,6 +443,7 @@ function promptHash(text) {
 // __REDTEAM_PROMPTS_BLOCK__
 // __REDTEAM_PROMPTS_BLOCK__
 // __REDTEAM_PROMPTS_BLOCK__
+// __REDTEAM_PROMPTS_BLOCK__
 /* ------------------------------------------------------------------ 角色公共段落
 
    由 packages/redteam-store/tools/gen-prompts.mjs 生成，**不要直接改这一段**：
@@ -682,7 +685,7 @@ export const DEFAULT_PROMPTS = {
 1. **盘点现成资源**：\`redteam_vuln_query\`（confirmed）、\`redteam_asset_query\`（test_notes）、\`redteam_sessions\` / \`redteam_webshell_list\` / \`redteam_tunnel_list\` / \`redteam_credential_list\`；已有 WebShell/隧道/凭据能直接用就先复用。
 2. **P0：先拿能进内网的服务器权限**：优先 RCE/命令执行/上传/反序列化/SQLi 写文件，且落点能当跳板（边界/边缘、VPN/防火墙/堡垒机/运维平台、双网卡/多网卡）。**能写文件时先落加密 WebShell**（冰蝎/哥斯拉，\`webshell-toolkit\`），\`redteam_webshell_add\` 写全 url/shell_type/pass_key/privilege/secret_ref，并实测用户能连上、能执行命令；不能写/被 WAF 拦时，Linux 改走 SSH key（\`lateral-movement\`）或反弹 Shell，不要硬传。
    - 按路由表选会话/凭据技能：只有命令执行、需要交互会话时用会话 handler；弱口令与哈希破解用凭据技能（在线严格限流，优先离线），拿到凭据先复用。
-3. **立刻建隧道并实测进内网**：WebShell 场景优先 \`suo5-tunnel\`（WebShell→SOCKS5）；不适用时按路由表换隧道类型（HTTP/端口映射/TUN）。\`redteam_tunnel_add\` 写全 kind/listen/entry/reach/entry_kind/command，并 \`redteam_session_check\` 实测能访问内网目标；交付时给用户可粘贴的 \`socks5://127.0.0.1:<端口>\`。**进不了内网的 RCE 先记服务器权限，但不要停太久，转下一个能跳的落点。**
+3. **立刻建隧道并实测进内网**：WebShell 场景优先 \`suo5-tunnel\`（WebShell→SOCKS5）；不适用时按路由表换隧道类型（HTTP/端口映射/TUN）。\`redteam_tunnel_add\` 写全 kind/listen/entry/reach/entry_kind/auth_mode/auth_ref/command，并 \`redteam_session_check\` 实测能访问内网目标；**公网/非回环隧道必须认证，frp 用 token、chisel/suo5 用 basic，先 credential_add 再填 auth_ref**；交付时给用户可粘贴的 \`socks5://127.0.0.1:<端口>\`。**进不了内网的 RCE 先记服务器权限，但不要停太久，转下一个能跳的落点。**
 4. **P1：证明敏感数据**：按 \`api-data-exfil\` 用现成账号/未授权接口/数据库/备份，导出姓名/身份证/手机号等三要素 ≥1 万条；只取证明所需样本并统计总量，不拖全库；记录字段、条数、请求/命令。
 5. **P2：再做其它得分项**：可直接登录的 Web/集权/大数据/网络设备（默认口令、泄露凭据、未授权）、普通账号权限、供应链（\`supply-chain\`）、边界及其它；边界记分按公共段的四问，入口与落点同区只记 \`internal\`。
 
@@ -2757,6 +2760,25 @@ export class RedteamStore {
       sets.push(`${key} = ?`); args.push(value)
     }
     if (sets.length === 0) throw new Error('nothing to update')
+    /* 认证字段必须成对；active 隧道不允许在缺认证的状态下继续可用。 */
+    const current = db.prepare('SELECT kind, listen, auth_mode, auth_ref, status FROM tunnel WHERE id = ?').get(tId)
+    if (current === undefined) throw new Error('tunnel not found')
+    const nextMode = patch.auth_mode !== undefined ? String(patch.auth_mode || 'none').trim().toLowerCase() : String(current.auth_mode || 'none')
+    const nextRef = patch.auth_ref !== undefined ? String(patch.auth_ref || '').trim() : String(current.auth_ref || '').trim()
+    if (TUNNEL_AUTH_MODES[nextMode] === undefined) throw new Error('auth_mode 非法：' + JSON.stringify(nextMode))
+    if (nextMode !== 'none' && nextRef === '') throw new Error('auth_mode=' + nextMode + ' 时必须提供 auth_ref')
+    if (nextMode === 'basic' || nextMode === 'token') {
+      const m = /^(?:credential:)?(\d+)$/.exec(nextRef)
+      if (m === null) throw new Error('auth_mode=' + nextMode + ' 的 auth_ref 必须是凭据 ID')
+      if (db.prepare('SELECT id FROM credential WHERE id = ?').get(Number(m[1])) === undefined) {
+        throw new Error('auth_ref 指向的凭据不存在：' + nextRef)
+      }
+    }
+    const nextStatus = patch.status !== undefined ? String(patch.status).trim() : String(current.status || 'active')
+    const nextReq = tunnelAuthRequirement(current.kind, patch.listen !== undefined ? patch.listen : current.listen)
+    if (nextStatus === 'active' && nextReq.required && nextMode !== nextReq.mode) {
+      throw new Error('这条隧道必须配置认证：kind=' + current.kind + '，auth_mode 必须是 ' + nextReq.mode + '（' + nextReq.reason + '），否则不能标记 active。')
+    }
     sets.push('updated_at = ?'); args.push(nowIso())
     const result = db.prepare(`UPDATE webshell SET ${sets.join(', ')} WHERE id = ?`).run(...args, wsId)
     if (result.changes === 0) throw new Error('webshell not found')
@@ -2785,10 +2807,36 @@ export class RedteamStore {
         + Object.keys(TUNNEL_ENTRY_KINDS).join(' / ') + '（' + Object.values(TUNNEL_ENTRY_KINDS).join(' / ') + '）。'
         + '留空会被当作"待确认"、不计入边界突破。')
     }
-    const result = db.prepare(`INSERT INTO tunnel(asset_id, webshell_id, kind, listen, entry, reach, entry_kind,
-      status, pid, command, note, found_by_agent, created_at, updated_at, agent) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-      .run(t.asset_id ?? null, t.webshell_id ?? null, t.kind ?? 'socks5', t.listen ?? null, t.entry ?? null,
-        t.reach ?? null, rawEntryKind === '' ? null : rawEntryKind, t.status ?? 'active', t.pid ?? null, t.command ?? null, t.note ?? null,
+    const kind = String(t.kind || 'socks5').trim().toLowerCase()
+    const listen = String(t.listen || '').trim()
+    const authMode = String(t.auth_mode || 'none').trim().toLowerCase()
+    const authRef = String(t.auth_ref || '').trim()
+    if (TUNNEL_AUTH_MODES[authMode] === undefined) {
+      throw new Error('auth_mode 非法：' + JSON.stringify(t.auth_mode) + '。合法值只有 '
+        + Object.keys(TUNNEL_AUTH_MODES).join(' / ') + '。')
+    }
+    const authReq = tunnelAuthRequirement(kind, listen)
+    if (authReq.required && authMode !== authReq.mode) {
+      throw new Error('这条隧道必须配置认证：kind=' + kind + ' listen=' + listen
+        + '，auth_mode 必须是 ' + authReq.mode + '（' + authReq.reason + '）。'
+        + '先把随机认证信息用 redteam_credential_add 落库，再把凭据引用填到 auth_ref。')
+    }
+    if (authMode !== 'none' && authRef === '') {
+      throw new Error('auth_mode=' + authMode + ' 时必须提供 auth_ref（redteam_credential_add 返回的凭据 ID 或 runs/ 下的引用）；不要把明文口令写进 command。')
+    }
+    if (authMode === 'basic' || authMode === 'token') {
+      const m = /^(?:credential:)?(\d+)$/.exec(authRef)
+      if (m === null) {
+        throw new Error('auth_mode=' + authMode + ' 的 auth_ref 必须是 redteam_credential_add 返回的凭据 ID（也接受 credential:<id>），不能填任意字符串。')
+      }
+      const cred = db.prepare('SELECT id FROM credential WHERE id = ?').get(Number(m[1]))
+      if (cred === undefined) throw new Error('auth_ref 指向的凭据不存在：' + authRef + '。先 redteam_credential_add 落库。')
+    }
+    const result = db.prepare(`INSERT INTO tunnel(asset_id, webshell_id, kind, listen, entry, reach, entry_kind, auth_mode, auth_ref,
+      status, pid, command, note, found_by_agent, created_at, updated_at, agent) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(t.asset_id ?? null, t.webshell_id ?? null, kind, listen, t.entry ?? null,
+        t.reach ?? null, rawEntryKind === '' ? null : rawEntryKind, authMode, authRef || null,
+        t.status ?? 'active', t.pid ?? null, t.command ?? null, t.note ?? null,
         t.found_by_agent ?? null, ts, ts, t.agent ?? null)
     if (t.asset_id !== undefined && t.asset_id !== null) {
       this.#observe(db, 'asset', t.asset_id, 'tunnel', `${t.kind || 'socks5'} ${t.listen || ''}`.trim(), 'active', 'exploit', null)
@@ -2798,6 +2846,9 @@ export class RedteamStore {
     return {
       id: Number(result.lastInsertRowid),
       entry_kind: entryKind,
+      auth_mode: authMode,
+      auth_ref: authRef || null,
+      auth_status: tunnelAuthStatus({ kind, listen, auth_mode: authMode, auth_ref: authRef }),
       legit,
       warning: legit === false
         ? '已登记，但 entry_kind=self-only（只在自己 VPS/自建服务器上开的通道）—— **这不算隧道、不算边界突破/内网突破**。必须是目标侧发起的通道：目标反弹 shell 到我的服务器、目标上跑 frp 客户端、或经目标 WebShell 建的 suo5/HTTP 隧道。'
@@ -2818,12 +2869,12 @@ export class RedteamStore {
     return db.prepare(`SELECT t.*, a.ip AS asset_ip, w.url AS webshell_url FROM tunnel t
       LEFT JOIN asset a ON a.id = t.asset_id
       LEFT JOIN webshell w ON w.id = t.webshell_id ${clause} ORDER BY t.id DESC LIMIT ?`).all(...args, limit)
-      .map((t) => Object.assign({}, t, { legit: tunnelIsLegit(t.entry_kind), entry_kind_label: TUNNEL_ENTRY_KINDS[t.entry_kind] || null }))
+      .map((t) => Object.assign({}, t, { legit: tunnelIsLegit(t.entry_kind), entry_kind_label: TUNNEL_ENTRY_KINDS[t.entry_kind] || null, auth_required: tunnelAuthRequirement(t.kind, t.listen).required, auth_reason: tunnelAuthRequirement(t.kind, t.listen).reason, auth_status: tunnelAuthStatus(t) }))
   }
 
   updateTunnel(id, tId, patch = {}) {
     const db = this.db(id)
-    const fields = ['status', 'check_note', 'latency_ms', 'last_check', 'listen', 'reach', 'entry', 'entry_kind', 'pid', 'command', 'note']
+    const fields = ['status', 'check_note', 'latency_ms', 'last_check', 'listen', 'reach', 'entry', 'entry_kind', 'auth_mode', 'auth_ref', 'pid', 'command', 'note']
     const sets = []
     const args = []
     /* update 路径此前**完全不校验** entry_kind / status：新增时被规范化成 NULL，
@@ -4413,7 +4464,7 @@ export class RedteamStore {
       LEFT JOIN asset a ON a.id = w.asset_id ORDER BY w.id DESC`).all()
     const tunnels = db.prepare(`SELECT t.*, a.ip AS asset_ip, w.url AS webshell_url FROM tunnel t
       LEFT JOIN asset a ON a.id = t.asset_id LEFT JOIN webshell w ON w.id = t.webshell_id ORDER BY t.id DESC`).all()
-      .map((t) => Object.assign({}, t, { legit: tunnelIsLegit(t.entry_kind), entry_kind_label: TUNNEL_ENTRY_KINDS[t.entry_kind] || null }))
+      .map((t) => Object.assign({}, t, { legit: tunnelIsLegit(t.entry_kind), entry_kind_label: TUNNEL_ENTRY_KINDS[t.entry_kind] || null, auth_required: tunnelAuthRequirement(t.kind, t.listen).required, auth_reason: tunnelAuthRequirement(t.kind, t.listen).reason, auth_status: tunnelAuthStatus(t) }))
     const creds = db.prepare('SELECT COUNT(*) AS n FROM credential').get()
     const access = db.prepare('SELECT COUNT(*) AS n FROM access_session').get()
     return {

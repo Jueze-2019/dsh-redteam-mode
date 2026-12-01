@@ -249,6 +249,7 @@ CREATE TABLE IF NOT EXISTS tunnel (
   asset_id INTEGER, webshell_id INTEGER, kind TEXT, listen TEXT,
   entry TEXT, reach TEXT,
   entry_kind TEXT,
+  auth_mode TEXT DEFAULT 'none', auth_ref TEXT,
   status TEXT DEFAULT 'unknown', last_check TEXT, check_note TEXT, latency_ms INTEGER,
   pid TEXT, command TEXT, note TEXT, found_by_agent TEXT, created_at TEXT, updated_at TEXT, agent TEXT
 );
@@ -634,6 +635,8 @@ export function migrate(db) {
     try { db.exec('ALTER TABLE stage DROP COLUMN blue_team') } catch { /* 老 SQLite 不支持则保留 */ }
   }
   /* 阶段归属：得分命中可显式覆盖（默认自动推导）；攻击步骤记录所属阶段 */
+  ensure('tunnel', 'auth_mode', "TEXT DEFAULT 'none'")
+  ensure('tunnel', 'auth_ref', 'TEXT')
   ensure('score_hit', 'stage_code', 'TEXT')
   /* 自建账号标记：自己注册/自己创建的账号不算得分权限，只作过程记录（老数据默认 0） */
   try {
@@ -784,6 +787,50 @@ export function tunnelIsLegit(entryKind) {
   const k = String(entryKind || '').trim()
   if (k === '') return null
   return k !== 'self-only'
+}
+
+/** 隧道认证方式。none 只允许用于回环监听；对外监听必须配置认证。 */
+const TUNNEL_AUTH_MODES = {
+  none: '无需认证（仅限回环监听）',
+  basic: '用户名 / 密码',
+  token: 'Token',
+  key: '密钥 / 证书',
+}
+export { TUNNEL_AUTH_MODES }
+
+/** listen 是否是本机回环（只有回环才允许无认证）。 */
+export function isLoopbackListen(listen) {
+  const raw = String(listen || '').trim()
+  if (raw === '') return false
+  let host = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '')
+  if (host.startsWith('[')) host = host.slice(1, host.indexOf(']'))
+  else host = host.split(':')[0]
+  return ['127.0.0.1', 'localhost', '::1'].includes(host.toLowerCase())
+}
+
+/**
+ * 返回这条隧道要求的认证方式；required=false 表示回环监听可以不带认证。
+ * frp 和 ssh-r 对外暴露面最大，分别强制 token 和 key。
+ */
+export function tunnelAuthRequirement(kind, listen) {
+  const k = String(kind || 'socks5').trim().toLowerCase()
+  if (k === 'frp') return { required: true, mode: 'token', reason: 'frp 公网 token' }
+  if (k === 'ssh-r') return { required: true, mode: 'key', reason: 'SSH 密钥认证' }
+  if (isLoopbackListen(listen)) return { required: false, mode: 'none', reason: '仅本机回环' }
+  if (['suo5', 'chisel', 'socks5', 'other'].includes(k)) {
+    return { required: true, mode: 'basic', reason: '对外监听必须加认证' }
+  }
+  return { required: false, mode: 'none', reason: '未知类型，按本机通道处理' }
+}
+
+/** 认证状态：ok / missing / not-needed；给面板和报告统一口径。 */
+export function tunnelAuthStatus(t) {
+  const req = tunnelAuthRequirement(t && t.kind, t && t.listen)
+  const mode = String((t && t.auth_mode) || 'none')
+  const ref = String((t && t.auth_ref) || '').trim()
+  if (!req.required) return mode === 'none' || ref === '' ? 'not-needed' : 'ok'
+  if (mode === 'none' || ref === '') return 'missing'
+  return 'ok'
 }
 
 /**
