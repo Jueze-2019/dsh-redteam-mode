@@ -39,10 +39,12 @@ DSH RedTeam 模式运行在 DeepSeek Harness（DSH）里，用来组织红队测
 
 ```sh
 dsh plugin --profile web add \
-  https://github.com/Jueze-2019/dsh-redteam-mode/releases/download/v0.16.1/dsh-redteam-mode-0.16.1.tgz
+  https://github.com/Jueze-2019/dsh-redteam-mode/releases/download/v0.16.3/dsh-redteam-mode-0.16.3.tgz
 ```
 
-安装后重启一次 `dsh web`，在助手栏选择“红队模式”。
+安装后重启一次 `dsh web`，在助手栏选择“红队模式”。7 个执行角色预设（`redteam-worker*`）
+仍注册供主会话通过 `agent_preset` 调用，但不再显示在模式选择器里；红队相关的模式入口只保留
+「红队模式」一个（DSH 自带的 standard / chat / ptc / minimal / cordis 照常显示）。
 
 前置条件：
 

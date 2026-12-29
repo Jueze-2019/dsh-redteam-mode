@@ -42,6 +42,7 @@ ok((manifest.files ?? []).includes('cordis.patch.yml') && (manifest.files ?? [])
 ok(!(manifest.files ?? []).includes('skills') && npmSkillFiles.length === 41, 'npm 包显式列出全部 41 个技能（不用 skills 通配，排除本地自有技能）')
 ok(npmSkillFiles.every((f) => pkgSkillFiles.includes(f)), 'npm 技能清单里的文件都在包内')
 ok(!npmSkillFiles.includes('egress-ip-rotate.md'), '本地自有技能 egress-ip-rotate 不随包')
+ok(!npmSkillFiles.includes('rea-reverse-engineering.md'), '本地 REA 技能不随包（由 $DSH_HOME/skills 提供）')
 ok(riskySkillFiles.every((f) => npmSkillFiles.includes(f)), '专项/操作类技能全部随 npm 包分发')
 
 console.log('— 补丁层')
@@ -116,19 +117,46 @@ ok((decl.match(/sampleOverCapGlobResults: false/g) || []).length >= 8,
   '主预设 + 执行角色 + 6 个角色变体都带 tool-fs-search 的必填 sampleOverCapGlobResults（缺了会 mount 失败）')
 ok(/redteamMode/.test(decl) && /skills/.test(decl), '技能目录运行时解析（redteamMode 服务，包搬到哪都对）')
 ok(/dshHomePath\('skills'\)/.test(decl), '技能根顺序：$DSH_HOME/skills 排在包内目录前面')
-ok(/name: '@deepseek-ai\/dsh-workflow-ptc'/.test(decl) && !/name: '@deepseek-ai\/dsh-workflow-worker-thread'/.test(decl),
-  'workflow 行用随基座分发的 @deepseek-ai/dsh-workflow-ptc（worker-thread 已下线）')
+ok(!/@deepseek-ai\/dsh-(workflow-ptc|workflow-worker-thread|tool-workflow|tool-ralph)\b/.test(decl)
+  && !/workflowEngine/.test(decl),
+  '不再声明 DSH 0.4 已移除的 workflow/ralph 包与 workflowEngine 隔离')
+ok(!/modelSelectionSettings:|backgroundMode:/.test(decl),
+  '不再使用 DSH 0.4 已忽略的 modelSelectionSettings / backgroundMode 配置键')
+ok(/modelSelection: true/.test(decl) && /modelDiscovery: true/.test(decl),
+  '主预设恢复子智能体模型选择/发现能力（DSH 0.4 配置键）')
+ok(/interrupt: false/.test(decl), '主预设关闭 interrupt_agent（与 DSH 0.4 官方预设一致）')
 const declRows = [...decl.matchAll(/^ {10}- id: (\S+)$/gm)].map((m) => m[1])
 ok(declRows.length >= 25, `带上了两份预设的完整插件列表（${declRows.length} 个顶层预设行）`)
-for (const wanted of ['persona', 'redteam-tools', 'skill-filesystem', 'delegation', 'tool-web']) {
+for (const wanted of ['persona', 'redteam-tools', 'skill-filesystem', 'delegation', 'tool-web', 'present']) {
   ok(declRows.includes(wanted), `关键顶层行在：${wanted}`)
 }
 /* 委派行嵌在 `delegation` 组里（缩进更深），单独确认没有被平铺/丢掉 */
 ok(/^\s+- id: tool-subagent$/m.test(decl) && /maxDepth: 1/.test(decl),
   '组内的 tool-subagent 行与其 maxDepth=1 硬约束随声明行一起带过来')
 ok(/agentPreset: redteam-worker/.test(decl), 'tool-subagent 用 agentPreset 指向执行角色预设')
-ok(/allowedAgentPresets:/.test(decl) && ['recon','assess','vuln-scan','exploit','internal-recon','internal'].every((r) => decl.includes('redteam-worker-' + r)),
-  '主预设列出 6 个按角色裁剪的执行预设（recon/assess/vuln-scan/exploit/internal-recon/internal）')
+/* 只看**主预设声明**自己的 allowedAgentPresets 块。此前在整段生成区里搜
+   `redteam-worker-internal-recon`，命中的是后面角色预设的声明行，漏掉了主预设
+   白名单少了 internal-recon（模型因此选不到这个角色预设）。 */
+const mainDecl = (() => {
+  const at = decl.indexOf('- id: preset-redteam\n')
+  const next = decl.indexOf('- id: preset-redteam-worker\n')
+  return at >= 0 && next > at ? decl.slice(at, next) : ''
+})()
+const allowedBlock = /allowedAgentPresets:\s*\n([\s\S]*?)\n\s*maxDepth:/.exec(mainDecl)
+const allowedIds = allowedBlock === null ? [] : [...allowedBlock[1].matchAll(/-\s+(\S+)/g)].map((m) => m[1])
+const expectedAllowed = [
+  'redteam-worker',
+  'redteam-worker-recon',
+  'redteam-worker-assess',
+  'redteam-worker-vuln-scan',
+  'redteam-worker-exploit',
+  'redteam-worker-internal-recon',
+  'redteam-worker-internal',
+]
+ok(allowedBlock !== null && expectedAllowed.every((id) => allowedIds.includes(id)),
+  '主预设的 allowedAgentPresets 明确包含通用 worker + 6 个角色预设（含 internal-recon）')
+ok(mainDecl.includes('`internal-recon`→`redteam-worker-internal-recon`'),
+  '主预设的角色映射写明了 internal-recon 对应的专属执行预设')
 for (const r of ['recon','assess','vuln-scan','exploit','internal-recon','internal']) {
   ok(decl.includes('- id: preset-redteam-worker-' + r) && new RegExp('profile: ' + r).test(decl),
     '角色预设声明存在并带 profile=' + r)
@@ -245,12 +273,15 @@ console.log('— 浏览器半侧的注册 id')
 
 console.log('— 技能随包分发（发行契约：只带侦察/检测向技能）')
 const skills = readdirSync(join(root, 'skills')).filter((f) => f.endsWith('.md'))
+const repoSkills = readdirSync(join(root, '..', '..', 'skills')).filter((f) => f.endsWith('.md'))
 const { OMITTED_SKILLS: omitted } = await import('../tools/distribution.mjs')
-const shippedCount = readdirSync(join(root, '..', '..', 'skills')).filter((f) => f.endsWith('.md')).length - omitted.length
-ok(skills.length === shippedCount, `打包技能 ${skills.length} 个（仓库 ${shippedCount + omitted.length} 个，发行排除 ${omitted.length} 个）`)
+/* 本机可能额外放了私有技能（由 OMITTED_SKILLS 排除）；公开仓库只跟踪随包技能，
+   所以只统计仓库里确实存在的排除项，干净克隆上也能通过。 */
+const presentOmitted = omitted.filter((f) => repoSkills.includes(f))
+const shippedCount = repoSkills.length - presentOmitted.length
+ok(skills.length === shippedCount, `打包技能 ${skills.length} 个（仓库 ${repoSkills.length} 个，本机排除 ${presentOmitted.length} 个）`)
 for (const f of omitted) {
-  ok(!skills.includes(f), `攻击链技能不随包分发：${f}`)
-  ok(existsSync(join(root, '..', '..', 'skills', f)), `但它仍在仓库里（随 Release 附件分发）：${f}`)
+  ok(!skills.includes(f), `不随包分发的本机自有技能：${f}`)
 }
 const badSkill = skills.find((f) => {
   const text = readFileSync(join(root, 'skills', f), 'utf8')

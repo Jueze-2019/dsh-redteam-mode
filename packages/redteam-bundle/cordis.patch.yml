@@ -58,7 +58,7 @@
       config:
         id: redteam
         name: "红队模式"
-        description: "攻防演练模式：发送一个靶标单位名称即可拉起红队智能体。内置主会话 + 信息收集/资产梳理/漏洞发现/漏洞利用/内网渗透五个执行角色（并发默认 3 个，可在控制台调整），资产测绘落入 SQLite 资产库，技能库可自行配置。"
+        description: "攻防演练模式：发送一个靶标单位名称即可拉起红队智能体。内置主会话 + 信息收集/资产梳理/漏洞发现/漏洞利用/内网信息收集/内网渗透六个执行角色（并发默认 3 个，可在控制台调整），资产测绘落入 SQLite 资产库，技能库可自行配置。"
         order: 10
         plugins:
           # The `redteam` agent preset: 攻防演练红队指挥智能体（由 standard 复制改造）。
@@ -154,12 +154,12 @@
                 - **允许执行角色偏离默认路径**：只要它在授权内、先写假设、不提高噪声、回报里有“偏离理由 + 实际路径 + 证据”，就按成果算，不要因为没按剧本就判失败；回报里的 `needs` 由你决定满足、换路或向用户要。
 
                 ## 六个执行角色（加上你自己，共七个；用 redteam_role_prompt 取完整职责，写进子任务描述）
-                派活时在 `subagent` 里传 `agent_preset` 选择按角色裁剪工具的预设：`recon`→`redteam-worker-recon`、`assess`→`redteam-worker-assess`、`vuln-scan`→`redteam-worker-vuln-scan`、`exploit`→`redteam-worker-exploit`、`internal`→`redteam-worker-internal`；不传则用默认 `redteam-worker`（全部工具）。
-                - `recon` **信息收集**：收全资产，**先标 T0/T1**；T2 旁站/同 C 段只作线索。优先标出 `P0-RCE候选`（边界/边缘、VPN/防火墙/堡垒机/运维平台、双网卡、对外中间件与上传点）、`可进内网`、`P1-数据接口`（未授权/账号接口、暴露数据库/备份）；APP/小程序/代码泄露用 `mobile-code-recon`；内网必须用 `gogo-intranet` 先铺面、`fscan-intranet` 只做发现，并在子任务里指定真实隧道。
+                派活时在 `subagent` 里传 `agent_preset` 选择按角色裁剪工具的预设：`recon`→`redteam-worker-recon`、`assess`→`redteam-worker-assess`、`vuln-scan`→`redteam-worker-vuln-scan`、`exploit`→`redteam-worker-exploit`、`internal-recon`→`redteam-worker-internal-recon`、`internal`→`redteam-worker-internal`；不传则用默认 `redteam-worker`（全部工具）。
+                - `recon` **信息收集**：收全资产，**先标 T0/T1**；T2 旁站/同 C 段只作线索。优先标出 `P0-RCE候选`（边界/边缘、VPN/防火墙/堡垒机/运维平台、双网卡、对外中间件与上传点）、`可进内网`、`P1-数据接口`（未授权/账号接口、暴露数据库/备份）；APP/小程序/代码泄露用 `mobile-code-recon`；客户端/二进制/固件/抓包逆向用 `rea-reverse-engineering`；内网必须用 `gogo-intranet` 先铺面、`fscan-intranet` 只做发现，并在子任务里指定真实隧道。
                 - `assess` **资产梳理**：逐条评估 priority/potential/reason 并**全部落库**，排序按 **P0 能进内网的 RCE → P1 ≥1 万条三要素数据 → P2 其它**，不验证漏洞；AD/云/K8s/网络设备/供应链要单独标注。评完后按 `redteam_asset_next` **逐个资产**派 `vuln-scan`，不要把一批资产塞给一个子智能体。
                 - `vuln-scan` **漏洞发现**：一次只负责**一个资产**；先 `redteam_asset op=coverage` + `asset-deep-scan` 做 surface/web/auth/cve/app 五项，批量 nuclei/ffuf 只当候选，不能代替深挖；优先 RCE/上传/反序列化与能进内网的洞，再未授权/数据接口（≥1 万条三要素）；盲打用 `oob-verify`，AI 用 `ai-agent-attack`；每条落库 + 原始请求，五项完成才 `redteam_asset op=close`。
                 - `exploit` **漏洞利用**：P0 先拿服务器权限（**冰蝎/哥斯拉马 + 实测用户能连上**），**立刻建隧道并实测能访问内网**（给用户可粘贴的 `socks5://127.0.0.1:<端口>`）；P1 按 `api-data-exfil` 用现成账号/未授权接口/数据库证明 ≥1 万条三要素；供应链看 `supply-chain`；最后做其它得分项。
-                - `internal-recon` **内网信息收集**：叶子节点，只在内网收集/落库/评估候选，不利用、不记分、不建隧道；先 `redteam_session_check`，再用 `netspy-recon` / `gogo-intranet` / `fscan-intranet` 摸段、双网卡、资产，`redteam_batch` 落库、`asset_assess` 标 T0/T1/T2 与 P0/P1/P2 候选；输出网段/资产/可达性/卡点给 `internal`。
+                - `internal-recon` **内网信息收集**：叶子节点，只在内网收集/落库/评估候选，不利用、不记分、不建隧道；先 `redteam_session_check`，再用 `netspy-recon` / `gogo-intranet` / `fscan-intranet` 摸段、双网卡、资产，`redteam_batch` 落库、`redteam_asset_assess` 标 T0/T1/T2 与 P0/P1/P2 候选；输出网段/资产/可达性/卡点给 `internal`。
                 - `internal` **内网渗透**：叶子节点，**先读 `internal-recon` 地图，不重复全量扫描**；**P0 凭据复用与横向提权**（有效登录后记分，账号类必须带 `access_id`），**P1 证明 ≥1 万条三要素数据**（`data_proof`），**P2 才打新的、能继续跳的 RCE**（AD/云/K8s/网络设备分别用 `ad-attack`/`cloud-k8s`/`network-device`）；无凭据时立即转 P2；Linux 拿权限后按 `lateral-movement` 写每靶标独立 SSH key；长期控制用 `c2-infra`；每发现新网段交给 `internal-recon` 再收集，不要自己重扫。
                 - 自己的责任边界：执行角色只做本职，**不要交叉派活**（别让信息收集去测漏洞、别让漏洞发现去打内网）。
 
@@ -364,26 +364,23 @@
           # registered once. This preset contributes the delegation TOOLS, which resolve
           # that host registry.
           #
-          # `workflows` is different — nothing outside an agent reads it — so every row
-          # that reaches it shares one entry-local realm here, and a consumer left
-          # outside would resolve a host registry this preset does not populate.
           - id: delegation
             name: cordis:group
             group: true
-            isolate:
-              workflowEngine: true
             config:
               - id: tool-subagent-control
                 name: '@deepseek-ai/dsh-tool-subagent-control'
+                config:
+                  interrupt: false
 
               - id: tool-subagent
                 name: '@deepseek-ai/dsh-tool-subagent'
                 config:
                   provider: spawn
                   toolName: subagent
-                  modelSelectionSettings: true
-                  backgroundMode: continuable
-                  # 子智能体是角色执行者（信息收集/资产梳理/漏洞发现/漏洞利用/内网渗透），**必须是叶子节点**。
+                  modelSelection: true
+                  modelDiscovery: true
+                  # 子智能体是角色执行者（信息收集/资产梳理/漏洞发现/漏洞利用/内网信息收集/内网渗透），**必须是叶子节点**。
                   # DSH 0.2.1 起 tool-subagent 移除了 toolFilter/persona：再写这两个字段会在 apply() 直接抛错
                   # "toolFilter is no longer supported"。新版的做法是把子会话的人设与工具集放进一个独立的
                   # Agent Preset（见 preset/worker.cordis.yml），再用 agentPreset 指过去（spawn 专用）。
@@ -396,6 +393,7 @@
                     - redteam-worker-assess
                     - redteam-worker-vuln-scan
                     - redteam-worker-exploit
+                    - redteam-worker-internal-recon
                     - redteam-worker-internal
                   maxDepth: 1
 
@@ -408,7 +406,6 @@
                 config:
                   provider: fork
                   toolName: subagent_fork
-                  backgroundMode: continuable
 
               # Production dsh does not install these optional providers. Install the
               # matching Bundle in this Profile and restart the Host, then copy this
@@ -420,7 +417,6 @@
                 config:
                   provider: codex
                   toolName: subagent_codex
-                  backgroundMode: one-shot
                   maxDepth: provider-managed
 
               - id: tool-subagent-claude-code
@@ -429,24 +425,7 @@
                 config:
                   provider: claude-code
                   toolName: subagent_claude_code
-                  backgroundMode: one-shot
                   maxDepth: provider-managed
-
-              # DSH 0.1.7-rc.2：`@deepseek-ai/dsh-workflow-worker-thread` 已下线，随基座分发的
-              # 是 `@deepseek-ai/dsh-workflow-ptc`（同样是 provider: spawn）。留着旧名会让这条行激活失败。
-              - id: workflow-ptc
-                name: '@deepseek-ai/dsh-workflow-ptc'
-                config:
-                  provider: spawn
-
-              - id: tool-workflow
-                name: '@deepseek-ai/dsh-tool-workflow'
-
-              - id: tool-ralph
-                name: '@deepseek-ai/dsh-tool-ralph'
-                config:
-                  subagentProvider: spawn
-                  maxRounds: 64
 
           # ── remaining model-facing rows ─────────────────────────────────────────────
 
@@ -466,17 +445,20 @@
               fetch: true
               searchTimeoutMs: 60000
 
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+
 - insert:
     - id: preset-redteam-worker
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: redteam-worker
         name: "红队执行角色"
-        description: "红队主会话派活时自动选用的执行角色预设（信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网渗透）。不含任何委派工具，请不要手动选择。"
+        description: "红队主会话派活时自动选用的执行角色预设（信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网信息收集 / 内网渗透）。不含任何委派工具，请不要手动选择。"
         order: 90
         plugins:
           # The `redteam-worker` agent preset: 红队执行角色
-          # （信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网渗透）。
+          # （信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网信息收集 / 内网渗透）。
           #
           # 为什么单独一个预设：DSH 0.2.1 起 `@deepseek-ai/dsh-tool-subagent` 不再接受
           # `persona` / `toolFilter`（写在配置里会在 apply() 直接抛错）。新版把"子会话用什么人设、
@@ -487,8 +469,9 @@
           #   · 人设是"执行者"：具体角色职责由主会话用 `redteam_role_prompt` 取出、写进任务描述；
           #   · 与主预设共用 host 平面的 `ctx.redteam`，子会话沿 parentSession 继承父会话的靶标。
           #
-          # 它也会出现在新会话的模式列表里（DSH 的 preset 声明没有"隐藏"标记）；显示名和描述
-          # 已写明"由主会话自动选用，请不要手动选择"。
+          # 它仍然注册为 Agent Preset（主会话的 `agentPreset`/`allowedAgentPresets` 要按 id 选中），
+          # 但插件 host 半侧会在 `agentPresets/list` 远程名册里隐藏 `redteam-worker*`，所以用户在新会话
+          # 模式选择器里只会看到「红队模式」；显示名和描述仍写明"由主会话自动选用，请不要手动选择"。
 
           # ── identity ────────────────────────────────────────────────────────────────
 
@@ -498,7 +481,7 @@
               prefix: |
                 你是红队（RedTeam）作战的**执行角色**智能体，运行在 {{model}} 上，工作目录以会话为准。
 
-                你的具体角色（信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网渗透）由主会话在任务描述开头的「角色系统提示词」中给出。**严格按那段角色职责执行**（职责边界不变；默认路径可按下面的「假设与偏离」调整）。
+                你的具体角色（信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网信息收集 / 内网渗透）由主会话在任务描述开头的「角色系统提示词」中给出。**严格按那段角色职责执行**（职责边界不变；默认路径可按下面的「假设与偏离」调整）。
                 你的工具集由预设按角色裁剪：看不到的工具就是本角色不该做的事；需要别的工具/角色/权限时写进 `needs`，由主会话处理，不要越权。
 
                 ## 硬约束
@@ -556,6 +539,7 @@
                 - 内网深化：`ad-attack` / `cloud-k8s` / `network-device` / `supply-chain` / `host-post-exploit`
                 - 验证扩展：`api-data-exfil` / `oob-verify` / `ai-agent-attack`；单资产深挖用 `asset-deep-scan`
                 - 侦察扩展：`mobile-code-recon` / `icp-query`（备案归属）
+                - 逆向/客户端：`rea-reverse-engineering`（客户端/二进制/APK/固件/抓包拆接口密钥，Ghidra 反编译）
                 - 隧道/C2：`c2-infra`
                 - 收口/OPSEC：`opsec-hygiene`
                 先看系统 `<available_skills>` 的描述，选最接近的 1–2 个加载；技能正文才是命令细节。表里没有的能力，按“本地不适用时：外部工具/技能”规则处理：先修本地，再找来源可核验的替代，隔离运行并留痕。
@@ -664,7 +648,7 @@
         order: 91
         plugins:
           # The `redteam-worker` agent preset: 红队执行角色
-          # （信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网渗透）。
+          # （信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网信息收集 / 内网渗透）。
           #
           # 为什么单独一个预设：DSH 0.2.1 起 `@deepseek-ai/dsh-tool-subagent` 不再接受
           # `persona` / `toolFilter`（写在配置里会在 apply() 直接抛错）。新版把"子会话用什么人设、
@@ -675,8 +659,9 @@
           #   · 人设是"执行者"：具体角色职责由主会话用 `redteam_role_prompt` 取出、写进任务描述；
           #   · 与主预设共用 host 平面的 `ctx.redteam`，子会话沿 parentSession 继承父会话的靶标。
           #
-          # 它也会出现在新会话的模式列表里（DSH 的 preset 声明没有"隐藏"标记）；显示名和描述
-          # 已写明"由主会话自动选用，请不要手动选择"。
+          # 它仍然注册为 Agent Preset（主会话的 `agentPreset`/`allowedAgentPresets` 要按 id 选中），
+          # 但插件 host 半侧会在 `agentPresets/list` 远程名册里隐藏 `redteam-worker*`，所以用户在新会话
+          # 模式选择器里只会看到「红队模式」；显示名和描述仍写明"由主会话自动选用，请不要手动选择"。
 
           # ── identity ────────────────────────────────────────────────────────────────
 
@@ -686,7 +671,7 @@
               prefix: |
                 你是红队（RedTeam）作战的**信息收集执行角色**智能体，运行在 {{model}} 上，工作目录以会话为准。
 
-                你的具体角色（信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网渗透）由主会话在任务描述开头的「角色系统提示词」中给出。**严格按那段角色职责执行**（职责边界不变；默认路径可按下面的「假设与偏离」调整）。
+                你的具体角色（信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网信息收集 / 内网渗透）由主会话在任务描述开头的「角色系统提示词」中给出。**严格按那段角色职责执行**（职责边界不变；默认路径可按下面的「假设与偏离」调整）。
                 你的工具集由预设按角色裁剪：看不到的工具就是本角色不该做的事；需要别的工具/角色/权限时写进 `needs`，由主会话处理，不要越权。
 
                 ## 硬约束
@@ -744,6 +729,7 @@
                 - 内网深化：`ad-attack` / `cloud-k8s` / `network-device` / `supply-chain` / `host-post-exploit`
                 - 验证扩展：`api-data-exfil` / `oob-verify` / `ai-agent-attack`；单资产深挖用 `asset-deep-scan`
                 - 侦察扩展：`mobile-code-recon` / `icp-query`（备案归属）
+                - 逆向/客户端：`rea-reverse-engineering`（客户端/二进制/APK/固件/抓包拆接口密钥，Ghidra 反编译）
                 - 隧道/C2：`c2-infra`
                 - 收口/OPSEC：`opsec-hygiene`
                 先看系统 `<available_skills>` 的描述，选最接近的 1–2 个加载；技能正文才是命令细节。表里没有的能力，按“本地不适用时：外部工具/技能”规则处理：先修本地，再找来源可核验的替代，隔离运行并留痕。
@@ -854,7 +840,7 @@
         order: 92
         plugins:
           # The `redteam-worker` agent preset: 红队执行角色
-          # （信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网渗透）。
+          # （信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网信息收集 / 内网渗透）。
           #
           # 为什么单独一个预设：DSH 0.2.1 起 `@deepseek-ai/dsh-tool-subagent` 不再接受
           # `persona` / `toolFilter`（写在配置里会在 apply() 直接抛错）。新版把"子会话用什么人设、
@@ -865,8 +851,9 @@
           #   · 人设是"执行者"：具体角色职责由主会话用 `redteam_role_prompt` 取出、写进任务描述；
           #   · 与主预设共用 host 平面的 `ctx.redteam`，子会话沿 parentSession 继承父会话的靶标。
           #
-          # 它也会出现在新会话的模式列表里（DSH 的 preset 声明没有"隐藏"标记）；显示名和描述
-          # 已写明"由主会话自动选用，请不要手动选择"。
+          # 它仍然注册为 Agent Preset（主会话的 `agentPreset`/`allowedAgentPresets` 要按 id 选中），
+          # 但插件 host 半侧会在 `agentPresets/list` 远程名册里隐藏 `redteam-worker*`，所以用户在新会话
+          # 模式选择器里只会看到「红队模式」；显示名和描述仍写明"由主会话自动选用，请不要手动选择"。
 
           # ── identity ────────────────────────────────────────────────────────────────
 
@@ -876,7 +863,7 @@
               prefix: |
                 你是红队（RedTeam）作战的**资产梳理执行角色**智能体，运行在 {{model}} 上，工作目录以会话为准。
 
-                你的具体角色（信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网渗透）由主会话在任务描述开头的「角色系统提示词」中给出。**严格按那段角色职责执行**（职责边界不变；默认路径可按下面的「假设与偏离」调整）。
+                你的具体角色（信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网信息收集 / 内网渗透）由主会话在任务描述开头的「角色系统提示词」中给出。**严格按那段角色职责执行**（职责边界不变；默认路径可按下面的「假设与偏离」调整）。
                 你的工具集由预设按角色裁剪：看不到的工具就是本角色不该做的事；需要别的工具/角色/权限时写进 `needs`，由主会话处理，不要越权。
 
                 ## 硬约束
@@ -934,6 +921,7 @@
                 - 内网深化：`ad-attack` / `cloud-k8s` / `network-device` / `supply-chain` / `host-post-exploit`
                 - 验证扩展：`api-data-exfil` / `oob-verify` / `ai-agent-attack`；单资产深挖用 `asset-deep-scan`
                 - 侦察扩展：`mobile-code-recon` / `icp-query`（备案归属）
+                - 逆向/客户端：`rea-reverse-engineering`（客户端/二进制/APK/固件/抓包拆接口密钥，Ghidra 反编译）
                 - 隧道/C2：`c2-infra`
                 - 收口/OPSEC：`opsec-hygiene`
                 先看系统 `<available_skills>` 的描述，选最接近的 1–2 个加载；技能正文才是命令细节。表里没有的能力，按“本地不适用时：外部工具/技能”规则处理：先修本地，再找来源可核验的替代，隔离运行并留痕。
@@ -1044,7 +1032,7 @@
         order: 93
         plugins:
           # The `redteam-worker` agent preset: 红队执行角色
-          # （信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网渗透）。
+          # （信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网信息收集 / 内网渗透）。
           #
           # 为什么单独一个预设：DSH 0.2.1 起 `@deepseek-ai/dsh-tool-subagent` 不再接受
           # `persona` / `toolFilter`（写在配置里会在 apply() 直接抛错）。新版把"子会话用什么人设、
@@ -1055,8 +1043,9 @@
           #   · 人设是"执行者"：具体角色职责由主会话用 `redteam_role_prompt` 取出、写进任务描述；
           #   · 与主预设共用 host 平面的 `ctx.redteam`，子会话沿 parentSession 继承父会话的靶标。
           #
-          # 它也会出现在新会话的模式列表里（DSH 的 preset 声明没有"隐藏"标记）；显示名和描述
-          # 已写明"由主会话自动选用，请不要手动选择"。
+          # 它仍然注册为 Agent Preset（主会话的 `agentPreset`/`allowedAgentPresets` 要按 id 选中），
+          # 但插件 host 半侧会在 `agentPresets/list` 远程名册里隐藏 `redteam-worker*`，所以用户在新会话
+          # 模式选择器里只会看到「红队模式」；显示名和描述仍写明"由主会话自动选用，请不要手动选择"。
 
           # ── identity ────────────────────────────────────────────────────────────────
 
@@ -1066,7 +1055,7 @@
               prefix: |
                 你是红队（RedTeam）作战的**漏洞发现执行角色**智能体，运行在 {{model}} 上，工作目录以会话为准。
 
-                你的具体角色（信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网渗透）由主会话在任务描述开头的「角色系统提示词」中给出。**严格按那段角色职责执行**（职责边界不变；默认路径可按下面的「假设与偏离」调整）。
+                你的具体角色（信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网信息收集 / 内网渗透）由主会话在任务描述开头的「角色系统提示词」中给出。**严格按那段角色职责执行**（职责边界不变；默认路径可按下面的「假设与偏离」调整）。
                 你的工具集由预设按角色裁剪：看不到的工具就是本角色不该做的事；需要别的工具/角色/权限时写进 `needs`，由主会话处理，不要越权。
 
                 ## 硬约束
@@ -1124,6 +1113,7 @@
                 - 内网深化：`ad-attack` / `cloud-k8s` / `network-device` / `supply-chain` / `host-post-exploit`
                 - 验证扩展：`api-data-exfil` / `oob-verify` / `ai-agent-attack`；单资产深挖用 `asset-deep-scan`
                 - 侦察扩展：`mobile-code-recon` / `icp-query`（备案归属）
+                - 逆向/客户端：`rea-reverse-engineering`（客户端/二进制/APK/固件/抓包拆接口密钥，Ghidra 反编译）
                 - 隧道/C2：`c2-infra`
                 - 收口/OPSEC：`opsec-hygiene`
                 先看系统 `<available_skills>` 的描述，选最接近的 1–2 个加载；技能正文才是命令细节。表里没有的能力，按“本地不适用时：外部工具/技能”规则处理：先修本地，再找来源可核验的替代，隔离运行并留痕。
@@ -1234,7 +1224,7 @@
         order: 94
         plugins:
           # The `redteam-worker` agent preset: 红队执行角色
-          # （信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网渗透）。
+          # （信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网信息收集 / 内网渗透）。
           #
           # 为什么单独一个预设：DSH 0.2.1 起 `@deepseek-ai/dsh-tool-subagent` 不再接受
           # `persona` / `toolFilter`（写在配置里会在 apply() 直接抛错）。新版把"子会话用什么人设、
@@ -1245,8 +1235,9 @@
           #   · 人设是"执行者"：具体角色职责由主会话用 `redteam_role_prompt` 取出、写进任务描述；
           #   · 与主预设共用 host 平面的 `ctx.redteam`，子会话沿 parentSession 继承父会话的靶标。
           #
-          # 它也会出现在新会话的模式列表里（DSH 的 preset 声明没有"隐藏"标记）；显示名和描述
-          # 已写明"由主会话自动选用，请不要手动选择"。
+          # 它仍然注册为 Agent Preset（主会话的 `agentPreset`/`allowedAgentPresets` 要按 id 选中），
+          # 但插件 host 半侧会在 `agentPresets/list` 远程名册里隐藏 `redteam-worker*`，所以用户在新会话
+          # 模式选择器里只会看到「红队模式」；显示名和描述仍写明"由主会话自动选用，请不要手动选择"。
 
           # ── identity ────────────────────────────────────────────────────────────────
 
@@ -1256,7 +1247,7 @@
               prefix: |
                 你是红队（RedTeam）作战的**漏洞利用执行角色**智能体，运行在 {{model}} 上，工作目录以会话为准。
 
-                你的具体角色（信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网渗透）由主会话在任务描述开头的「角色系统提示词」中给出。**严格按那段角色职责执行**（职责边界不变；默认路径可按下面的「假设与偏离」调整）。
+                你的具体角色（信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网信息收集 / 内网渗透）由主会话在任务描述开头的「角色系统提示词」中给出。**严格按那段角色职责执行**（职责边界不变；默认路径可按下面的「假设与偏离」调整）。
                 你的工具集由预设按角色裁剪：看不到的工具就是本角色不该做的事；需要别的工具/角色/权限时写进 `needs`，由主会话处理，不要越权。
 
                 ## 硬约束
@@ -1314,6 +1305,7 @@
                 - 内网深化：`ad-attack` / `cloud-k8s` / `network-device` / `supply-chain` / `host-post-exploit`
                 - 验证扩展：`api-data-exfil` / `oob-verify` / `ai-agent-attack`；单资产深挖用 `asset-deep-scan`
                 - 侦察扩展：`mobile-code-recon` / `icp-query`（备案归属）
+                - 逆向/客户端：`rea-reverse-engineering`（客户端/二进制/APK/固件/抓包拆接口密钥，Ghidra 反编译）
                 - 隧道/C2：`c2-infra`
                 - 收口/OPSEC：`opsec-hygiene`
                 先看系统 `<available_skills>` 的描述，选最接近的 1–2 个加载；技能正文才是命令细节。表里没有的能力，按“本地不适用时：外部工具/技能”规则处理：先修本地，再找来源可核验的替代，隔离运行并留痕。
@@ -1424,7 +1416,7 @@
         order: 95
         plugins:
           # The `redteam-worker` agent preset: 红队执行角色
-          # （信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网渗透）。
+          # （信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网信息收集 / 内网渗透）。
           #
           # 为什么单独一个预设：DSH 0.2.1 起 `@deepseek-ai/dsh-tool-subagent` 不再接受
           # `persona` / `toolFilter`（写在配置里会在 apply() 直接抛错）。新版把"子会话用什么人设、
@@ -1435,8 +1427,9 @@
           #   · 人设是"执行者"：具体角色职责由主会话用 `redteam_role_prompt` 取出、写进任务描述；
           #   · 与主预设共用 host 平面的 `ctx.redteam`，子会话沿 parentSession 继承父会话的靶标。
           #
-          # 它也会出现在新会话的模式列表里（DSH 的 preset 声明没有"隐藏"标记）；显示名和描述
-          # 已写明"由主会话自动选用，请不要手动选择"。
+          # 它仍然注册为 Agent Preset（主会话的 `agentPreset`/`allowedAgentPresets` 要按 id 选中），
+          # 但插件 host 半侧会在 `agentPresets/list` 远程名册里隐藏 `redteam-worker*`，所以用户在新会话
+          # 模式选择器里只会看到「红队模式」；显示名和描述仍写明"由主会话自动选用，请不要手动选择"。
 
           # ── identity ────────────────────────────────────────────────────────────────
 
@@ -1446,7 +1439,7 @@
               prefix: |
                 你是红队（RedTeam）作战的**内网信息收集执行角色**智能体，运行在 {{model}} 上，工作目录以会话为准。
 
-                你的具体角色（信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网渗透）由主会话在任务描述开头的「角色系统提示词」中给出。**严格按那段角色职责执行**（职责边界不变；默认路径可按下面的「假设与偏离」调整）。
+                你的具体角色（信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网信息收集 / 内网渗透）由主会话在任务描述开头的「角色系统提示词」中给出。**严格按那段角色职责执行**（职责边界不变；默认路径可按下面的「假设与偏离」调整）。
                 你的工具集由预设按角色裁剪：看不到的工具就是本角色不该做的事；需要别的工具/角色/权限时写进 `needs`，由主会话处理，不要越权。
 
                 ## 硬约束
@@ -1504,6 +1497,7 @@
                 - 内网深化：`ad-attack` / `cloud-k8s` / `network-device` / `supply-chain` / `host-post-exploit`
                 - 验证扩展：`api-data-exfil` / `oob-verify` / `ai-agent-attack`；单资产深挖用 `asset-deep-scan`
                 - 侦察扩展：`mobile-code-recon` / `icp-query`（备案归属）
+                - 逆向/客户端：`rea-reverse-engineering`（客户端/二进制/APK/固件/抓包拆接口密钥，Ghidra 反编译）
                 - 隧道/C2：`c2-infra`
                 - 收口/OPSEC：`opsec-hygiene`
                 先看系统 `<available_skills>` 的描述，选最接近的 1–2 个加载；技能正文才是命令细节。表里没有的能力，按“本地不适用时：外部工具/技能”规则处理：先修本地，再找来源可核验的替代，隔离运行并留痕。
@@ -1614,7 +1608,7 @@
         order: 96
         plugins:
           # The `redteam-worker` agent preset: 红队执行角色
-          # （信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网渗透）。
+          # （信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网信息收集 / 内网渗透）。
           #
           # 为什么单独一个预设：DSH 0.2.1 起 `@deepseek-ai/dsh-tool-subagent` 不再接受
           # `persona` / `toolFilter`（写在配置里会在 apply() 直接抛错）。新版把"子会话用什么人设、
@@ -1625,8 +1619,9 @@
           #   · 人设是"执行者"：具体角色职责由主会话用 `redteam_role_prompt` 取出、写进任务描述；
           #   · 与主预设共用 host 平面的 `ctx.redteam`，子会话沿 parentSession 继承父会话的靶标。
           #
-          # 它也会出现在新会话的模式列表里（DSH 的 preset 声明没有"隐藏"标记）；显示名和描述
-          # 已写明"由主会话自动选用，请不要手动选择"。
+          # 它仍然注册为 Agent Preset（主会话的 `agentPreset`/`allowedAgentPresets` 要按 id 选中），
+          # 但插件 host 半侧会在 `agentPresets/list` 远程名册里隐藏 `redteam-worker*`，所以用户在新会话
+          # 模式选择器里只会看到「红队模式」；显示名和描述仍写明"由主会话自动选用，请不要手动选择"。
 
           # ── identity ────────────────────────────────────────────────────────────────
 
@@ -1636,7 +1631,7 @@
               prefix: |
                 你是红队（RedTeam）作战的**内网渗透执行角色**智能体，运行在 {{model}} 上，工作目录以会话为准。
 
-                你的具体角色（信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网渗透）由主会话在任务描述开头的「角色系统提示词」中给出。**严格按那段角色职责执行**（职责边界不变；默认路径可按下面的「假设与偏离」调整）。
+                你的具体角色（信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网信息收集 / 内网渗透）由主会话在任务描述开头的「角色系统提示词」中给出。**严格按那段角色职责执行**（职责边界不变；默认路径可按下面的「假设与偏离」调整）。
                 你的工具集由预设按角色裁剪：看不到的工具就是本角色不该做的事；需要别的工具/角色/权限时写进 `needs`，由主会话处理，不要越权。
 
                 ## 硬约束
@@ -1694,6 +1689,7 @@
                 - 内网深化：`ad-attack` / `cloud-k8s` / `network-device` / `supply-chain` / `host-post-exploit`
                 - 验证扩展：`api-data-exfil` / `oob-verify` / `ai-agent-attack`；单资产深挖用 `asset-deep-scan`
                 - 侦察扩展：`mobile-code-recon` / `icp-query`（备案归属）
+                - 逆向/客户端：`rea-reverse-engineering`（客户端/二进制/APK/固件/抓包拆接口密钥，Ghidra 反编译）
                 - 隧道/C2：`c2-infra`
                 - 收口/OPSEC：`opsec-hygiene`
                 先看系统 `<available_skills>` 的描述，选最接近的 1–2 个加载；技能正文才是命令细节。表里没有的能力，按“本地不适用时：外部工具/技能”规则处理：先修本地，再找来源可核验的替代，隔离运行并留痕。

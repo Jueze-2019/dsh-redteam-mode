@@ -155,6 +155,51 @@ export function installPreset(options = {}) {
 }
 
 /**
+ * 把内部执行角色预设从 `agentPresets/list` 远程名册里隐藏，但保留它们的注册。
+ *
+ * 红队主会话的 `tool-subagent` 仍按 id 选择 `redteam-worker*`；
+ * 浏览器里的模式选择器与「设置 → Agent 预设」只读取 `agentPresets/list`，
+ * 所以过滤远程导出即可做到“模式列表只留红队模式”，不需要也不应该删除
+ * worker 预设本身。DSH 0.4 没有原生的隐藏标记，这里包装一次
+ * `remoteExportList`：只过滤 `redteam-worker*`，其它内置预设原样保留。
+ *
+ * @param ctx - 插件上下文。
+ */
+function hideInternalWorkerPresets(ctx) {
+  const HIDDEN_PREFIX = 'redteam-worker'
+  try {
+    ctx.inject(['agentPresets'], (scope) => {
+      const service = scope.get('agentPresets')
+      if (service === undefined || service === null || typeof service.remoteExportList !== 'function') return
+      const proto = Object.getPrototypeOf(service)
+      if (proto === null || typeof proto.remoteExportList !== 'function') return
+      const original = proto.remoteExportList
+      if (original.__redteamHiddenWorkerFilter === true) return
+      const filtered = async function (...args) {
+        const result = await original.apply(this, args)
+        if (result === null || typeof result !== 'object' || !Array.isArray(result.presets)) return result
+        return {
+          ...result,
+          presets: result.presets.filter((entry) => {
+            const id = entry && entry.id
+            return !(typeof id === 'string' && id.startsWith(HIDDEN_PREFIX))
+          }),
+        }
+      }
+      filtered.__redteamHiddenWorkerFilter = true
+      proto.remoteExportList = filtered
+      scope.effect(() => () => {
+        if (proto.remoteExportList === filtered) proto.remoteExportList = original
+      }, 'redteam-mode: hide internal worker presets')
+      ctx.logger?.info?.('redteam-mode: 已在模式列表中隐藏 redteam-worker* 内部角色预设')
+    })
+  } catch (error) {
+    /* 隐藏失败不该拖垮红队模式；最坏情况只是 worker 预设仍出现在模式列表里 */
+    ctx.logger?.warn?.('redteam-mode: 隐藏内部执行角色预设失败：%s', error && error.message ? error.message : String(error))
+  }
+}
+
+/**
  * @param ctx - 插件上下文。
  */
 export function apply(ctx) {
@@ -172,6 +217,7 @@ export function apply(ctx) {
   }
   /* Cordis 要求服务走 provide（直接赋值会报 "cannot set property without provide"） */
   ctx.provide('redteamMode', Object.freeze({ paths, preset: result }))
+  hideInternalWorkerPresets(ctx)
   ctx.logger?.info?.(
     'redteam-mode: 就绪（数据目录默认 $DSH_HOME/redteam；预设 %s；技能目录 %s）',
     result.dir, result.skillsDir,

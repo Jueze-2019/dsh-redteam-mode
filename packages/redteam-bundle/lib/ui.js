@@ -31,6 +31,31 @@ const sameDir = (a, b) => {
   try { return resolve(a) === resolve(b) } catch { return false }
 }
 
+/**
+ * 读取某根会话的直接子会话。
+ *
+ * DSH 0.4 的 `ctx.subagents` 已移除 `listChildren`，改用 `listDescendants(rootSessionId)`：
+ * 返回整棵子树并带 `parentId`/`depth`，这里按 `parentId === rootId` 取直接子级；
+ * 旧版 DSH 没有 `listDescendants` 时回退 `listChildren`。
+ *
+ * @param subagents - subagents 服务。
+ * @param rootId - 根会话 id。
+ * @returns 直接子会话条目数组。
+ */
+async function directChildEntries(subagents, rootId) {
+  if (subagents !== undefined && subagents !== null && typeof subagents.listDescendants === 'function') {
+    const entries = await subagents.listDescendants(rootId)
+    const rows = Array.isArray(entries) ? entries : []
+    return rows.filter((e) => e && e.kind === 'child'
+      && (e.parentId === undefined || e.parentId === null || String(e.parentId) === String(rootId)))
+  }
+  if (subagents !== undefined && subagents !== null && typeof subagents.listChildren === 'function') {
+    const entries = await subagents.listChildren(rootId)
+    return Array.isArray(entries) ? entries : []
+  }
+  throw new Error('subagents 注册表没有可用的子会话列表 API')
+}
+
 /** 技能分类放在 description 的 `【分类】` 前缀里。
  *  原因：DSH 模型侧技能目录只渲染 name + description，frontmatter 的 category 不会进清单；
  *  把分类写进描述，模型检索和面板分组才能同时看到。 */
@@ -161,7 +186,7 @@ async function updatePreflight(ctx) {
       })
       for (const root of roots) {
         try {
-          const kids = await subagents.listChildren(root.id)
+          const kids = await directChildEntries(subagents, root.id)
           for (const k of Array.isArray(kids) ? kids : []) {
             if (k && k.kind === 'child' && k.activity === 'running') running.push({ session: String(root.id), label: k.label || String(k.id) })
           }
@@ -725,7 +750,7 @@ async function handleAgentsOp(ctx, request) {
     })
     for (const root of roots) {
       try {
-        const kids = await subagents.listChildren(root.id)
+        const kids = await directChildEntries(subagents, root.id)
         for (const k of Array.isArray(kids) ? kids : []) {
           if (k && k.kind === 'child') children.push({ parent: String(root.id), label: k.label || String(k.id), activity: k.activity, mode: k.mode })
         }

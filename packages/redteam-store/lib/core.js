@@ -444,6 +444,7 @@ function promptHash(text) {
 // __REDTEAM_PROMPTS_BLOCK__
 // __REDTEAM_PROMPTS_BLOCK__
 // __REDTEAM_PROMPTS_BLOCK__
+// __REDTEAM_PROMPTS_BLOCK__
 /* ------------------------------------------------------------------ 角色公共段落
 
    由 packages/redteam-store/tools/gen-prompts.mjs 生成，**不要直接改这一段**：
@@ -575,15 +576,16 @@ export const DEFAULT_PROMPTS = {
 ## 派活（自包含 + 假设 + needs）
 - 先 \`redteam_agent_slot\` 看当前名额；要派就 acquire 占位，被拒就是满了，不要硬塞；默认按顺序派，只有确实互不依赖才并行。
 - 子任务必须自包含：目标范围、已知资产与入口（贴真实值）、**已经测过什么**、**2–3 条假设**、期望产出（落什么库）、需要什么资源，以及“你是叶子节点，不要再往下委派”。
-- 角色选择：\`recon\`/\`assess\`/\`vuln-scan\`/\`exploit\`/\`internal\` 对应 \`redteam-worker-<role>\`；用 \`redteam_role_prompt\` 取角色职责写进任务。
+- 角色选择：\`recon\`/\`assess\`/\`vuln-scan\`/\`exploit\`/\`internal-recon\`/\`internal\` 对应 \`redteam-worker-<role>\`；用 \`redteam_role_prompt\` 取角色职责写进任务。
 - **允许执行角色偏离默认路径**：只要它在授权内、先写假设、不提高噪声、回报里有“偏离理由 + 实际路径 + 证据”，就按成果算，不要因为没按剧本就判失败。
 - 回报里的 \`needs\` 由你处理：能满足就满足，不能就换路或向用户要；不要让执行角色越权自己解决。
 
-## 五个角色（简）
+## 六个角色（简）
 - \`recon\` **信息收集**：收全资产，优先标 \`P0-RCE候选\`、\`可进内网\`、\`P1-数据接口\`，不碰漏洞。
 - \`assess\` **资产梳理**：按 P0→P1→P2 排序落库，不验证漏洞。
 - \`vuln-scan\` **漏洞发现**：先查库；RCE/进内网优先，其次 ≥1 万条三要素数据接口。
 - \`exploit\` **漏洞利用**：先 RCE→服务器→隧道→实测进内网，再拿 ≥1 万条三要素数据。
+- \`internal-recon\` **内网信息收集**：走隧道摸段 / 双网卡 / 可达性，只收集评估，不利用不记分，产出地图给 \`internal\`。
 - \`internal\` **内网渗透**：走隧道挖全网段/双网卡，先打能继续跳的 RCE，再打 ≥1 万条三要素数据。
 
 ## 核对与汇报

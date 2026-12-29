@@ -11,8 +11,10 @@
  *   3. `test/bundle.test.mjs` —— 断言 npm 产物里不出现安装脚本/二进制。
  */
 
-/** npm 包里不含的技能（当前为空：全部原生技能随包）。 */
-export const OMITTED_SKILLS = []
+/** npm 包里不含的技能。
+ *  两项都是用户本机自有的扩展技能（依赖本机代理/REA 环境），不随公开包分发；
+ *  其中 `rea-reverse-engineering` 由 `$DSH_HOME/skills` 提供，提示词里按名字引用。 */
+export const OMITTED_SKILLS = ['egress-ip-rotate.md', 'rea-reverse-engineering.md']
 
 /** npm 包里不含的脚本（自动下载并安装渗透二进制 = 自动审查眼中的恶意行为特征）。 */
 export const OMITTED_SCRIPTS = [

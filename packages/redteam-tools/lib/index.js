@@ -236,20 +236,78 @@ function recordSessionBinding(store, exec, engagementId, name) {
   } catch { /* 面板回落，不阻断智能体 */ }
 }
 
+/**
+ * 读取某根会话的直接子会话。
+ *
+ * DSH 0.2.1-rc.2 起 `ctx.subagents.listChildren` 已移除，子代理服务改用
+ * `listDescendants(rootSessionId)`：它返回整棵子树，条目带 `parentId` / `depth`，
+ * 所以这里按 `parentId === rootSessionId` 只取直接子级。旧版 DSH 没有
+ * `listDescendants` 时仍回退 `listChildren`，保持老环境可用。
+ *
+ * @param ctx - 插件上下文。
+ * @param rootSessionId - 根会话 id。
+ * @returns 直接子会话条目数组。
+ */
+async function directChildEntries(ctx, rootSessionId) {
+  const subagents = ctx.get('subagents')
+  if (subagents === undefined || subagents === null) throw new Error('subagents 注册表不可用')
+  if (typeof subagents.listDescendants === 'function') {
+    const entries = await subagents.listDescendants(rootSessionId)
+    const rows = Array.isArray(entries) ? entries : []
+    return rows.filter((e) => e && e.kind === 'child'
+      && (e.parentId === undefined || e.parentId === null || String(e.parentId) === String(rootSessionId)))
+  }
+  if (typeof subagents.listChildren === 'function') {
+    const entries = await subagents.listChildren(rootSessionId)
+    return Array.isArray(entries) ? entries : []
+  }
+  throw new Error('subagents 注册表没有可用的子会话列表 API')
+}
+
+/**
+ * 从会话 id 沿 `header.parentSession` 走到根会话 id（最多 64 层，防环）。
+ * 子智能体结束时事件只带 `parentSessionId`，用它找到并发预约的 owner（根会话）。
+ *
+ * @param ctx - 插件上下文。
+ * @param sessionId - 任意会话 id。
+ * @returns 根会话 id；读不到注册表时返回入参。
+ */
+function rootSessionIdOf(ctx, sessionId) {
+  const start = String(sessionId)
+  try {
+    const sessions = ctx.get('sessions')
+    if (sessions === undefined || sessions === null || typeof sessions.list !== 'function') return start
+    const list = sessions.list()
+    const byId = new Map()
+    for (const session of Array.isArray(list) ? list : []) {
+      if (session && session.id !== undefined) byId.set(String(session.id), session)
+    }
+    let current = start
+    for (let guard = 0; guard < 64; guard += 1) {
+      const node = byId.get(current)
+      if (node === undefined) return current
+      const header = node.header
+      const parent = header && header.parentSession !== undefined && header.parentSession !== null
+        ? String(header.parentSession)
+        : ''
+      if (parent === '' || parent === current) return current
+      current = parent
+    }
+    return current
+  } catch {
+    return start
+  }
+}
+
 /** 实时并发占用：读 subagents 注册表里"真正在跑"的直接子会话数。 */
 async function liveRunningChildren(ctx, rootSessionId) {
-  const subagents = ctx.get('subagents')
-  if (subagents === undefined || subagents === null || typeof subagents.listChildren !== 'function') {
-    return { available: false, running: 0, error: 'subagents 注册表不可用（无法核对实际并发数，只能按预留计数）' }
-  }
   try {
-    const entries = await subagents.listChildren(rootSessionId)
-    const rows = Array.isArray(entries) ? entries : []
+    const rows = await directChildEntries(ctx, rootSessionId)
     const running = rows.filter((e) => e && e.kind === 'child' && e.activity === 'running')
     return {
       available: true,
       running: running.length,
-      running_labels: running.map((e) => e.label || e.id).slice(0, 20),
+      running_labels: running.map((e) => e.label || e.name || e.id).slice(0, 20),
       total_children: rows.filter((e) => e && e.kind === 'child').length,
     }
   } catch (error) {
@@ -567,7 +625,13 @@ export function apply(ctx, config = {}) {
   try {
     ctx.on('subagent/end', (info, parent) => {
       const parentSession = parent && parent.session
-      const { rootId } = bindingKeyOf({ agent: { session: parentSession } })
+      /* DSH 0.2.1-rc.2 起子代理生命周期事件只把 info 交给监听器，parent 不在第二参数里；
+         info.parentSessionId 才是直接创建者。旧版本若把 parent 传进来则作为兜底。 */
+      const parentSessionId = info && info.parentSessionId !== undefined && info.parentSessionId !== null
+        ? String(info.parentSessionId)
+        : (parentSession && parentSession.id !== undefined ? String(parentSession.id) : undefined)
+      if (parentSessionId === undefined || parentSessionId === '') return
+      const rootId = rootSessionIdOf(ctx, parentSessionId)
       const childId = info && info.id !== undefined ? String(info.id) : undefined
       if (rootId === undefined) return
       if (childId !== undefined && dropReservation(rootId, childId)) return
@@ -693,9 +757,12 @@ export function apply(ctx, config = {}) {
           error: '技能注册表不可用：无法做技能自检。请改用系统注入的 <available_skills> 清单人工核对，并向用户索要缺失的 key/资源。',
         }, null, 2)
       }
+      /* 红队技能由本预设里的 skill-filesystem 按 scope 注册；不传 scope 只能看到 host 全局层
+         （DSH 的技能服务只按 options.scope 叠层），会漏掉 38 个随包技能。 */
+      const skillLookup = exec && exec.agent !== undefined && exec.agent !== null ? { scope: exec.agent } : {}
       let summaries = []
       try {
-        summaries = await skills.list()
+        summaries = await skills.list(skillLookup)
       } catch (error) {
         return JSON.stringify({ ok: false, error: '读取技能目录失败：' + (error && error.message ? error.message : String(error)) }, null, 2)
       }
@@ -735,7 +802,7 @@ export function apply(ctx, config = {}) {
       const checked = []
       for (const summary of summaries) {
         let def
-        try { def = await skills.get(summary.name) } catch { def = undefined }
+        try { def = await skills.get(summary.name, skillLookup) } catch { def = undefined }
         const path = def && typeof def.path === 'string'
           ? def.path
           : (summary.resourceBase && summary.resourceBase.kind === 'directory' ? summary.resourceBase.path : null)
@@ -1212,7 +1279,7 @@ export function apply(ctx, config = {}) {
 
   registerTool(withStructuredErrors(defineTool({
     name: 'redteam_roles',
-    description: '列出红队角色及其职责标题（主会话 / 信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网渗透）。',
+    description: '列出红队角色及其职责标题（主会话 / 信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网信息收集 / 内网渗透）。',
     parameters: {},
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute() {
