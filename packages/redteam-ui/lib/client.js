@@ -301,11 +301,63 @@ window.__ModuleLoader__.load({
       if (win === null || win === undefined) requestFullInPlace()
     }
 
+    /* ── API 桥接：统一处理 HTTP 状态 / 非 JSON / 401 ─────────────────────
+       以前直接 `res.json()`：DSH 未登录时返回纯文本 `unauthorized`，页面会显示
+       `JSON Parse error`；HTTP 400/403 的 JSON 错误也照常 resolve，调用方只看到
+       `ok:false` 或被静默忽略。现在：
+         · HTTP 非 2xx → reject（带可读文案与 `status`/`kind`，调用方 `.catch` 能显示）；
+         · 2xx 但正文不是 JSON / 为空 → reject（写明状态码与片段）；
+         · HTTP 2xx 且 JSON 的 `{ok:false,error}` 仍 resolve，交给各业务分支显式处理
+           （`markShell`/`markTunnel` 等会检查 `ok:false` 并提示，不会假装成功）。 */
+    const API_UNAUTHORIZED_MESSAGE = '登录状态已失效或未授权（HTTP 401）：请刷新页面；若仍失败请重新登录 DSH。'
+    const apiError = (message, status, kind) => {
+      const error = new Error(message)
+      error.status = status
+      error.kind = kind
+      return error
+    }
+    const apiErrorText = (status, body, text) => {
+      if (status === 401) return API_UNAUTHORIZED_MESSAGE
+      if (body && typeof body === 'object' && typeof body.error === 'string' && body.error !== '') return body.error
+      const plain = typeof text === 'string' ? text.replace(/\s+/g, ' ').trim() : ''
+      if (status === 403) return '请求被拒绝（HTTP 403）' + (plain ? '：' + plain.slice(0, 160) : '：无权限或来源校验未通过')
+      if (status === 404) return '接口不存在（HTTP 404）' + (plain ? '：' + plain.slice(0, 160) : '：当前 dsh web 可能还是旧进程，请重启后刷新')
+      return '请求失败（HTTP ' + status + '）' + (plain ? '：' + plain.slice(0, 160) : '')
+    }
+    const parseApiResponse = async (res) => {
+      const status = res && typeof res.status === 'number' ? res.status : 200
+      const httpOk = res && typeof res.ok === 'boolean' ? res.ok : status < 400
+      let text = null
+      if (res && typeof res.text === 'function') {
+        try { text = await res.text() } catch (e) { text = null }
+      }
+      let body = null
+      let parsed = false
+      if (text !== null) {
+        if (text.trim() !== '') {
+          try { body = JSON.parse(text); parsed = true } catch (e) { parsed = false }
+        }
+      } else if (res && typeof res.json === 'function') {
+        /* 测试桩 / 旧式 Response 只实现 json()：保持兼容。 */
+        try { body = await res.json(); parsed = true } catch (e) { parsed = false }
+      }
+      if (!httpOk || status >= 400) throw apiError(apiErrorText(status, parsed ? body : null, text), status, 'http')
+      if (!parsed) {
+        const plain = typeof text === 'string' ? text.replace(/\s+/g, ' ').trim() : ''
+        if (plain === '') throw apiError('后端返回了空响应（HTTP ' + status + '）：请稍后重试或查看 dsh web 日志。', status, 'parse')
+        throw apiError('后端返回了非 JSON 响应（HTTP ' + status + '）：' + plain.slice(0, 160), status, 'parse')
+      }
+      return body
+    }
     const api = (req) => fetch('/redteam/api', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(req),
-    }).then((res) => res.json())
+    }).then(parseApiResponse).catch((error) => {
+      if (error && error.status !== undefined) throw error
+      throw apiError('无法连接 dsh web（网络错误）：' + String((error && error.message) || error)
+        + '。请确认服务仍在运行后重试。', 0, 'network')
+    })
 
     /* ── 证据截图：懒加载 + 缓存 + 点击放大 ────────────────────────────────
        图片走 base64（`shotData` op）而不是静态路由：这条桥已经做了同源校验，
@@ -458,10 +510,27 @@ window.__ModuleLoader__.load({
       privesc: '提权 / 横向', tunnel: '隧道 / 代理', other: '其它',
     }
     const POC_CAT_ORDER = Object.keys(POC_CAT_NAME)
-    /* 角色 code → 中文（报告/知识库都要标"谁发现的"） */
-    const ROLE_LABEL = {
+    /* 角色 code → 中文（报告/知识库/速览都要标"谁发现的"）。
+       与 store 的 ROLE_TITLES / ROLE_ORDER 保持一致：7 个角色 = 主会话 plan +
+       6 个执行角色（recon / assess / vuln-scan / exploit / internal-recon / internal）。
+       internal-recon 以前漏在 ROLE_LABEL 外，报告里会直接露出原始英文 code。 */
+    const ROLE_TITLES = {
       plan: '主会话（指挥）', recon: '信息收集', assess: '资产梳理',
-      'vuln-scan': '漏洞发现', exploit: '漏洞利用', internal: '内网渗透',
+      'vuln-scan': '漏洞发现', exploit: '漏洞利用',
+      'internal-recon': '内网信息收集', internal: '内网渗透',
+    }
+    const ROLE_LABEL = ROLE_TITLES
+    const ROLE_ORDER = ['recon', 'assess', 'vuln-scan', 'exploit', 'internal-recon', 'internal']
+    const ROLE_NUM = ['①', '②', '③', '④', '⑤', '⑥', '⑦']
+    /** 速览里每个角色的一句话职责（按 ROLE_ORDER + plan 顺序渲染）。 */
+    const ROLE_BRIEF = {
+      recon: '只收集资产，把单位资产收集完整（含边缘与未备案资产）',
+      assess: '一条一条过，评易打性并全部落库',
+      'vuln-scan': '先查库去重 → Nday/1day 优先 → 接口未授权探测',
+      exploit: '先拿服务器权限（冰蝎/哥斯拉马）+ 建 suo5 隧道，再打其它得分项',
+      'internal-recon': '进内网后先做内网信息收集：探内网资产 / 域 / 横向线索，只收集与梳理，写库交给后续角色',
+      internal: '走隧道，自己按 ①②③④ 四个子阶段做内网（叶子节点，不派活）',
+      plan: '只做计划、派活、汇总、汇报，不动手',
     }
 
     const fmt = (s) => (s ? String(s).replace('T', ' ').slice(0, 16) : '—')
@@ -623,6 +692,7 @@ window.__ModuleLoader__.load({
       const eng = props.engagement
       const snapshot = props.snapshot
       const refreshKey = props.refreshKey || 0
+      const sid = props.session || null
       const onGo = props.onGo || (() => {})
       const [chain, setChain] = React.useState(null)
       const [scores, setScores] = React.useState(null)
@@ -639,7 +709,7 @@ window.__ModuleLoader__.load({
           api({ op: 'scoreChain', engagement: eng }),
           api({ op: 'scores', engagement: eng }),
           api({ op: 'sessions', engagement: eng }),
-          api({ op: 'agentsStatus' }),
+          api({ op: 'agentsStatus', session: sid || undefined }),
         ]).then(([c, sc, se, ag]) => {
           setLoading(false)
           if (!c || c.ok === false) { setErr((c && c.error) || '读取战况失败'); return }
@@ -647,7 +717,7 @@ window.__ModuleLoader__.load({
           setSessions(se && se.ok !== false ? se : null); setAgents(ag && ag.ok !== false ? ag : null)
         }, (e) => { setLoading(false); setErr(String((e && e.message) || e)) })
       }
-      React.useEffect(load, [eng, refreshKey])
+      React.useEffect(load, [eng, refreshKey, sid])
 
       const stats = (snapshot && snapshot.stats) || {}
       const tests = (snapshot && snapshot.tests) || {}
@@ -794,7 +864,8 @@ window.__ModuleLoader__.load({
               h('div', { className: 'rt-ov-metric-row' },
                 metric('未评资产', String(tests.untested || 0), '台', (tests.untested || 0) > 0 ? 'warn' : 'mute'),
                 metric('服务已拿满', String((scores && scores.summary && scores.summary.serviceCappedHits) || 0), '条', 'mute'),
-                metric('执行智能体', used === null ? '—' : used + '/' + max, '在跑', used ? 'ok' : 'mute')),
+                metric('执行智能体', used === null ? '—' : used + '/' + max,
+                  agents && agents.scope === 'session' ? '本会话在跑' : '在跑', used ? 'ok' : 'mute')),
               h('div', { className: 'rt-ov-actions' },
                 h('button', { className: 'rt-btn', onClick: () => onGo('assets') }, '资产测绘'),
                 h('button', { className: 'rt-btn', onClick: () => onGo('agents') }, '智能体')))))
@@ -822,9 +893,12 @@ window.__ModuleLoader__.load({
       const [showAll, setShowAll] = React.useState(null)
       const [state, setState] = React.useState({ loading: false, error: null, total: 0, items: [] })
       const [domains, setDomains] = React.useState(null)
+      const [domainsErr, setDomainsErr] = React.useState(null)
       const [web, setWeb] = React.useState(null)
+      const [webErr, setWebErr] = React.useState(null)
       const [openId, setOpenId] = React.useState(null)
       const [detail, setDetail] = React.useState(null)
+      const [detailErr, setDetailErr] = React.useState(null)
       /* 左侧「外网 C 段 / 内网 C 段」两组各自折叠，状态按靶标记住 */
       const sideCollapse = useCollapse('assets-side:' + eng)
       const seq = React.useRef(0)
@@ -856,26 +930,44 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => {
         if (!eng || view !== 'domain') return
-        setDomains(null)
+        let alive = true
+        setDomains(null); setDomainsErr(null)
         api({ op: 'domains', engagement: eng, cidr: cidr || undefined })
-          .then((r) => setDomains((r && r.items) || []), () => setDomains([]))
+          .then((r) => {
+            if (!alive) return
+            if (!r || r.ok === false) { setDomains([]); setDomainsErr((r && r.error) || '域名读取失败'); return }
+            setDomains(r.items || [])
+          }, (e) => { if (alive) { setDomains([]); setDomainsErr(String((e && e.message) || e)) } })
+        return () => { alive = false }
       }, [eng, view, cidr, refreshKey])
 
       React.useEffect(() => {
         if (!eng || view !== 'web') return
-        setWeb(null)
+        let alive = true
+        setWeb(null); setWebErr(null)
         api({ op: 'web', engagement: eng, cidr: cidr || undefined })
-          .then((r) => setWeb((r && r.items) || []), () => setWeb([]))
+          .then((r) => {
+            if (!alive) return
+            if (!r || r.ok === false) { setWeb([]); setWebErr((r && r.error) || 'Web 资产读取失败'); return }
+            setWeb(r.items || [])
+          }, (e) => { if (alive) { setWeb([]); setWebErr(String((e && e.message) || e)) } })
+        return () => { alive = false }
       }, [eng, view, cidr, refreshKey])
 
 
+      const detailSeq = React.useRef(0)
       const toggleRow = (id) => {
-        if (openId === id) { setOpenId(null); setDetail(null); return }
+        const my = ++detailSeq.current
+        if (openId === id) { setOpenId(null); setDetail(null); setDetailErr(null); return }
         setOpenId(id)
         setDetail(null)
+        setDetailErr(null)
         api({ op: 'asset', engagement: eng, id: id }).then((r) => {
-          if (r && r.ok && r.asset) setDetail(r.asset)
-        }, () => {})
+          if (my !== detailSeq.current) return
+          if (!r || r.ok === false) { setDetailErr((r && r.error) || '资产详情读取失败'); return }
+          if (r.asset) setDetail(r.asset)
+          else setDetailErr('资产不存在或已删除')
+        }, (e) => { if (my === detailSeq.current) setDetailErr(String((e && e.message) || e)) })
       }
 
       const segs = (snapshot && snapshot.segments) || []
@@ -1163,7 +1255,7 @@ window.__ModuleLoader__.load({
               h('span', Object.assign({ className: 'rt-more' },
                 clickable(() => setShowAll(all ? null : it.id), { label: all ? '收起资产详情' : '展开资产详情', expanded: all })),
                 all ? '收起全部 ▲' : '展开全部（端口 · 指纹 · 溯源 · 测试记录）▼'))
-          : h('div', null, '加载中…')
+          : (detailErr !== null ? h('div', { className: 'rt-err' }, detailErr) : h('div', null, '加载中…'))
         rowNodes.push(h('div', {
           key: 'd' + it.id, className: 'rt-row',
           style: { cursor: 'default', gridTemplateColumns: '1fr' },
@@ -1182,22 +1274,24 @@ window.__ModuleLoader__.load({
 
       /* 域名维度：域名 → 关联资产 */
       const domainPane = h('div', { className: 'rt-table' },
-        domains === null ? h('div', { className: 'rt-empty' }, '加载中…')
-          : domains.length
-          ? domains.map((g) => h('div', { key: g.domain },
-              h('div', { className: 'rt-section', style: { padding: '8px 10px 4px' } },
-                h('a', { className: 'rt-link', href: 'http://' + g.domain, target: '_blank', rel: 'noreferrer' }, g.domain),
-                h('span', { className: 'rt-tag', style: { marginLeft: 8 } }, g.count + ' 个资产')),
-              g.assets.map((a) => h('div', {
-                key: String(g.domain) + '\u0000' + a.id + '\u0000' + a.ip, className: 'rt-row',
-                style: { gridTemplateColumns: '150px 130px 70px 1fr', cursor: 'pointer' },
-                onClick: () => { setView('list'); setQ(''); setQApplied(a.ip) },
-              },
-                h('span', { className: 'rt-mono' }, a.ip),
-                h('span', { className: 'rt-mono' }, a.segment),
-                h('span', null, h('span', { className: 'rt-tag rt-tag-' + (a.state === 'live' ? 'live' : 'dead') }, a.state === 'live' ? '存活' : a.state)),
-                h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, (a.names || []).join(', '))))))
-          : h('div', { className: 'rt-empty' }, cidr ? '该 C 段下暂无域名（切换到「全部 C 段」看全量）' : '暂无域名数据（信息收集阶段会写入域名）'))
+        domainsErr !== null
+          ? h('div', { className: 'rt-err' }, domainsErr)
+          : domains === null ? h('div', { className: 'rt-empty' }, '加载中…')
+            : domains.length
+              ? domains.map((g) => h('div', { key: g.domain },
+                  h('div', { className: 'rt-section', style: { padding: '8px 10px 4px' } },
+                    h('a', { className: 'rt-link', href: 'http://' + g.domain, target: '_blank', rel: 'noreferrer' }, g.domain),
+                    h('span', { className: 'rt-tag', style: { marginLeft: 8 } }, g.count + ' 个资产')),
+                  g.assets.map((a) => h('div', {
+                    key: String(g.domain) + '\u0000' + a.id + '\u0000' + a.ip, className: 'rt-row',
+                    style: { gridTemplateColumns: '150px 130px 70px 1fr', cursor: 'pointer' },
+                    onClick: () => { setView('list'); setQ(''); setQApplied(a.ip) },
+                  },
+                    h('span', { className: 'rt-mono' }, a.ip),
+                    h('span', { className: 'rt-mono' }, a.segment),
+                    h('span', null, h('span', { className: 'rt-tag rt-tag-' + (a.state === 'live' ? 'live' : 'dead') }, a.state === 'live' ? '存活' : a.state)),
+                    h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, (a.names || []).join(', '))))))
+              : h('div', { className: 'rt-empty' }, cidr ? '该 C 段下暂无域名（切换到「全部 C 段」看全量）' : '暂无域名数据（信息收集阶段会写入域名）'))
 
       /* Web 资产：标题 + 可直接点击的 URL */
       const webPane = h('div', { className: 'rt-table' },
@@ -1214,8 +1308,11 @@ window.__ModuleLoader__.load({
             h('span', { className: 'rt-mono' }, w.ip + ' · ' + w.segment_cidr),
             h('span', { style: { fontSize: 11 } }, [w.service, w.product, w.version].filter(Boolean).join(' ')))
         }),
-        web === null ? h('div', { className: 'rt-empty' }, '加载中…')
-          : (!web.length ? h('div', { className: 'rt-empty' }, cidr ? '该 C 段下暂无 Web 资产' : '暂无 Web 资产（HTTP 探测后会写入 URL 与标题）') : null))
+        webErr !== null ? h('div', { className: 'rt-err' }, webErr) : null,
+        webErr === null
+          ? (web === null ? h('div', { className: 'rt-empty' }, '加载中…')
+              : (!web.length ? h('div', { className: 'rt-empty' }, cidr ? '该 C 段下暂无 Web 资产' : '暂无 Web 资产（HTTP 探测后会写入 URL 与标题）') : null))
+          : null)
 
 
       let pane = listPane
@@ -1455,6 +1552,15 @@ window.__ModuleLoader__.load({
       const dirs = (meta.byDir || []).filter((d) => d.n > 0).slice(0, 6)
       const availSummary = meta.availability ? meta.availability.summary : null
       const needRestart = err !== null && String(err).indexOf('unknown op') >= 0
+      /* 新 host 的 items[] 带 issues；旧 host 只在 availability.broken[] 里按名字给，
+         这里统一取一份，保证点开技能详情也能看到"不可用原因 + 修复方法"。 */
+      const issuesOfSkill = (s) => {
+        if (!s) return []
+        if (Array.isArray(s.issues) && s.issues.length > 0) return s.issues
+        const brokenList = (meta.availability && meta.availability.broken) || []
+        const hit = brokenList.find((x) => x && x.name === s.name)
+        return hit && Array.isArray(hit.issues) ? hit.issues : []
+      }
 
       /* 紧凑行：状态 + 名称 + 一句话 + 来源；路径/完整描述/不可用原因放右侧详情。
          技能列表是"选工具"的索引，不是技能说明书。 */
@@ -1467,7 +1573,7 @@ window.__ModuleLoader__.load({
           className: 'rt-avail rt-avail-' + (s.availability || 'unknown'),
           title: (s.availability === 'available'
             ? '可用：正文能加载，必需的环境变量/本机路径/基础设施都在'
-            : (s.issues || []).map((x) => x.detail + (x.fix ? '\n  修复：' + x.fix : '')).join('\n')
+            : issuesOfSkill(s).map((x) => x.detail + (x.fix ? '\n  修复：' + x.fix : '')).join('\n')
               || (s.problems || []).join('\n') || '未知'),
         }, s.availability === 'available' ? '可用' : s.availability === 'broken' ? '不可用' : '未知'),
         h('div', { className: 'rt-skill-main' },
@@ -1477,7 +1583,7 @@ window.__ModuleLoader__.load({
         h('span', { className: 'rt-tag' }, s.category || '未分类'),
         h('span', { className: 'rt-tag' }, s.fromPlugin ? '插件' : '用户'),
         (s.problems || []).length > 0 && s.availability !== 'available'
-          ? h('span', { className: 'rt-avail rt-avail-broken', title: String((s.issues && s.issues[0] && s.issues[0].detail) || s.problems[0]) }, '!')
+          ? h('span', { className: 'rt-avail rt-avail-broken', title: String((issuesOfSkill(s)[0] && issuesOfSkill(s)[0].detail) || s.problems[0]) }, '!')
           : null))
 
       return h('div', { className: 'rt-split' },
@@ -1542,13 +1648,14 @@ window.__ModuleLoader__.load({
                   const s2 = items.find((x) => x.name === detail.name)
                   if (!s2) return null
                   const avail = s2.availability || 'unknown'
+                  const issues = issuesOfSkill(s2)
                   return h('div', null,
                     h('div', { className: 'rt-kv' }, h('b', null, '可用性'),
                       h('span', { className: 'rt-avail rt-avail-' + avail },
                         avail === 'available' ? '可用' : avail === 'broken' ? '不可用' : '未知（正文读不到）')),
-                    (s2.issues || []).length > 0
+                    issues.length > 0
                       ? h('div', { className: 'rt-kv' }, h('b', null, '不可用原因'),
-                          h('span', null, s2.issues.map((x, i) => h('div', { key: 'i' + i, style: { marginBottom: 6 } },
+                          h('span', null, issues.map((x, i) => h('div', { key: 'i' + i, style: { marginBottom: 6 } },
                             h('div', null, '· ' + x.detail),
                             x.fix
                               ? h('div', { style: { marginLeft: 14, color: 'var(--dsw-alias-label-secondary)' } }, '修复：' + x.fix)
@@ -1747,14 +1854,35 @@ window.__ModuleLoader__.load({
       const [accesses, setAccesses] = React.useState([])
       const [err, setErr] = React.useState(null)
       const [busy, setBusy] = React.useState(false)
+      const seq = React.useRef(0)
 
       const load = () => {
         if (!eng) return
+        const my = ++seq.current
         setBusy(true); setErr(null)
-        api({ op: 'attackFiles', engagement: eng }).then((r) => setFiles((r && r.items) || []), () => {})
-        api({ op: 'credentials', engagement: eng }).then((r) => setCreds((r && r.items) || []), () => {})
-        api({ op: 'access', engagement: eng }).then((r) => setAccesses((r && r.items) || []), () => {})
-        setBusy(false)
+        /* 三个请求都要等结果再决定 loading/错误：以前 `setBusy(false)` 同步执行（按钮立刻恢复），
+           失败又被 `() => {}` 吞掉，界面只会显示 0 条，用户以为"确实没有凭据/文件"。 */
+        const settle = (p) => p.then((r) => ({ r: r }), (e) => ({ e: e }))
+        Promise.all([
+          settle(api({ op: 'attackFiles', engagement: eng })),
+          settle(api({ op: 'credentials', engagement: eng })),
+          settle(api({ op: 'access', engagement: eng })),
+        ]).then((results) => {
+          if (my !== seq.current) return
+          setBusy(false)
+          const read = (label, x) => {
+            if (x.r && x.r.ok !== false) return { items: x.r.items || [] }
+            return { error: label + '：' + ((x.r && x.r.error) || (x.e && x.e.message) || '读取失败') }
+          }
+          const f = read('攻击文件', results[0])
+          const c = read('凭据', results[1])
+          const a = read('访问会话', results[2])
+          if (f.items) setFiles(f.items)
+          if (c.items) setCreds(c.items)
+          if (a.items) setAccesses(a.items)
+          const errs = [f.error, c.error, a.error].filter(Boolean)
+          setErr(errs.length ? errs.join('；') : null)
+        })
       }
       React.useEffect(load, [eng, refreshKey])
 
@@ -1819,6 +1947,13 @@ window.__ModuleLoader__.load({
         setMsg(null)
         api({ op: 'updateVuln', engagement: eng, id: id, patch: { status: next } }).then((r) => {
           if (!r || r.ok === false) { setMsg({ err: (r && r.error) || '更新失败' }); return }
+          /* store 找不到这条漏洞时返回 {ok:true, updated:false}：不能当成"已更新"，
+             否则界面提示成功、列表刷新后状态却没变。 */
+          if (r.updated === false) {
+            setMsg({ err: '未更新：找不到这条漏洞（可能已被删除），请刷新后再试' })
+            load()
+            return
+          }
           setMsg({ ok: '已更新为「' + (STATUS_LABEL[next] || next) + '」' })
           load()
         }, (e) => setMsg({ err: String((e && e.message) || e) }))
@@ -1909,7 +2044,10 @@ window.__ModuleLoader__.load({
             ['来源', v.source || '—'],
             ['发现角色', v.found_by_agent || '—'],
             ['发现时间', fmt(v.found_at)],
-            ['证据', (v.http_evidence || []).length + ' 条 HTTP · ' + (v.shot_count || 0) + ' 张截图'],
+            /* 截图张数由 listVulns 的 shot_count 下发（按 shot.vuln_id 统计）；旧 host 不下发时
+               如实写"未统计"，而不是把缺失当成 0 张。 */
+            ['证据', (v.http_evidence || []).length + ' 条 HTTP · '
+              + (v.shot_count === null || v.shot_count === undefined ? '截图数未统计' : v.shot_count + ' 张截图')],
           ] }),
           h(MetaBlock, { title: '拿到什么', children: h('div', { className: 'rt-gain-list' },
             gainedList.length
@@ -2258,7 +2396,7 @@ window.__ModuleLoader__.load({
         key: 'gap' + x.id, className: 'rt-rep-missing', style: { marginBottom: 4 },
       }, '#' + x.seq + ' ' + x.point_name + ' · ' + (x.target || x.asset_ip || '未标目标') + '：'
         + ((x.gaps || []).join('；') || '缺少复现材料')))
-      /* 面板里的四段式全文：与下载/导出的 Markdown 同源。
+      /* 面板里的三段式全文：与下载/导出的 Markdown 同源。
          去掉 HTML 锚点（Markdown 组件不解析）与图片行（面板里走卡片视图的 ShotStrip），
          避免把 `![证据](shots/x.png)` 当普通段落显示。 */
       const fullText = mdText
@@ -2303,7 +2441,7 @@ window.__ModuleLoader__.load({
           x.how ? h('div', { className: 'rt-rep-trace-how' }, x.how) : null,
           (x.steps || []).length === 0
             ? h('div', { className: 'rt-rep-missing' },
-                '本条未关联动作步骤，复现入口见上方「复现」。需要补记动作时用 redteam_chain_add（title / detail / tool / result），记分时也可带 point_code + evidence 一次完成。')
+                '本条未关联动作步骤，复现入口见上方「复现」。需要补记动作时用 redteam_score_hit 记分（带 point_code + command / result / evidence，动作记录会自动生成）。')
             : (x.steps || []).map((s, si) => h('div', { key: 's' + s.id, className: 'rt-rep-step' },
                 h('div', { className: 'rt-rep-step-head' },
                   h('span', { className: 'rt-rep-step-no' }, String(si + 1)),
@@ -2318,7 +2456,7 @@ window.__ModuleLoader__.load({
                   h('b', null, '执行 '),
                   s.tool
                     ? h('span', { className: 'rt-mono' }, s.tool)
-                    : h('span', { style: { color: 'var(--dsw-alias-state-warn-primary, #f59e0b)' } }, '未记录实际命令（redteam_chain_add 的 tool）')),
+                    : h('span', { style: { color: 'var(--dsw-alias-state-warn-primary, #f59e0b)' } }, '未记录实际命令（记分时未带 redteam_score_hit 的 command）')),
                 s.tool ? h('div', { style: { marginTop: 3 } },
                   h('button', {
                     className: 'rt-btn', style: { padding: '0 6px', fontSize: 11 },
@@ -2391,7 +2529,7 @@ window.__ModuleLoader__.load({
 
       return h('div', { className: 'rt-main' },
         h('div', { className: 'rt-toolbar' },
-          h('span', { style: { fontWeight: 600 } }, '红队得分报告（四段式）'),
+          h('span', { style: { fontWeight: 600 } }, '红队得分报告（三段式）'),
           summary ? h('span', { className: 'rt-tag rt-tag-live' }, '合计 ' + summary.points + ' 分') : null,
           summary ? h('span', { className: 'rt-tag' }, summary.count + ' 项得分') : null,
           summary ? h('span', { className: 'rt-tag' + (summary.missingRequests ? '' : ' rt-tag-live') },
@@ -2429,7 +2567,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'rt-body', style: { overflow: 'auto' } },
           h('details', { className: 'rt-rep-full', style: { margin: '0 0 10px' } },
             h('summary', { className: 'rt-rep-trace-head', style: { cursor: 'pointer', fontWeight: 600 } },
-              '详细报告查看（资产证明 / 得分汇总 / 凭据汇总 / 得分点复现）'),
+              '详细报告查看（资产归属证明 / 得分汇总 / 得分点复现）'),
             h('div', { className: 'rt-rep-full-body' },
               h('div', { className: 'rt-rep-full-head' },
                 h('span', { style: { fontWeight: 600 } }, '详细报告查看 · 全屏预览'),
@@ -2476,7 +2614,7 @@ window.__ModuleLoader__.load({
                     h('div', { style: { marginTop: 6, fontSize: 12 } },
                       '本报告只收录"拿到了分"的成果；没有得分的漏洞不进报告。拿到成果后用 redteam_score_hit 记分（目标资产 + 拿到的东西），并补 redteam_http_evidence_add 以便复现。')))),
         h('div', { className: 'rt-foot' },
-          h('span', null, '口径：只收录得分成果；下载/复制的 Markdown 按「资产证明 → 得分汇总 → 凭据汇总 → 得分点复现」组织；凭据默认脱敏')))
+          h('span', null, '口径：只收录得分成果；下载/复制的 Markdown 按「资产归属证明 → 得分汇总 → 得分点复现」组织；工具/面板默认显示明文凭据，导出脚本默认脱敏')))
     }
 
     /* ---------------------------------------------------------- 攻击文件 */
@@ -2647,7 +2785,8 @@ window.__ModuleLoader__.load({
         setMsg(okFlag ? { ok: message } : { err: message })
       })
       const useIt = (row) => {
-        api({ op: 'pocUse', id: row.id, used_on: '控制台手动标记' }).then(() => {
+        api({ op: 'pocUse', id: row.id, used_on: '控制台手动标记' }).then((r) => {
+          if (!r || r.ok === false) { setMsg({ err: (r && r.error) || '标记复用失败' }); return }
           setMsg({ ok: '已记一次复用：' + row.title })
           query()
         }, (e) => setMsg({ err: String((e && e.message) || e) }))
@@ -3314,7 +3453,14 @@ window.__ModuleLoader__.load({
         }, (e) => { if (my === seq.current) setErr(String((e && e.message) || e)) })
           .finally(() => { if (my === seq.current) inflight.current = false })
       }
-      React.useEffect(() => { seq.current += 1; load() }, [eng, refreshKey])
+      React.useEffect(() => {
+        /* 切靶标 / 刷新键变化：seq 加一让在途旧请求作废；**同时必须复位 inflight**。
+           旧请求随后 settle 时因 my !== seq.current 不会执行 finally 的复位，若这里不复位，
+           inflight 会永远为 true，之后 5 秒轮询和刷新按钮全部被 load() 开头的守卫挡死。 */
+        seq.current += 1
+        inflight.current = false
+        load()
+      }, [eng, refreshKey])
       React.useEffect(() => {
         if (!eng || !auto) return undefined
         const timer = setInterval(load, 5000)
@@ -3468,12 +3614,21 @@ window.__ModuleLoader__.load({
       const markTunnel = (t, status) => {
         setMsg(null)
         api({ op: 'updateTunnel', engagement: eng, id: t.id, patch: { status: status, check_note: '界面手动标记' } })
-          .then(() => load(), (e) => setMsg({ err: String((e && e.message) || e) }))
+          .then((r) => {
+            /* 业务失败是 HTTP 200 + {ok:false,error}（如对外隧道缺认证）：不检查就会"点了没反应" */
+            if (!r || r.ok === false) { setMsg({ err: (r && r.error) || '标记失败：服务端未说明原因' }); return }
+            setMsg({ ok: status === 'active' ? '已标记为可用' : '已标记为失效' })
+            load()
+          }, (e) => setMsg({ err: String((e && e.message) || e) }))
       }
       const markShell = (w, status) => {
         setMsg(null)
         api({ op: 'updateWebshell', engagement: eng, id: w.id, patch: { status: status, check_note: '界面手动标记' } })
-          .then(() => load(), (e) => setMsg({ err: String((e && e.message) || e) }))
+          .then((r) => {
+            if (!r || r.ok === false) { setMsg({ err: (r && r.error) || '标记失败：服务端未说明原因' }); return }
+            setMsg({ ok: status === 'offline' ? '已标记为失效' : '已标记为在线' })
+            load()
+          }, (e) => setMsg({ err: String((e && e.message) || e) }))
       }
 
       const sessCollapse = useCollapse('sessions:' + eng)
@@ -3688,12 +3843,13 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 智能体页签：并发名额（默认 3，可配置）+ 六个角色与它们的提示词。
+     * 智能体页签：并发名额（默认 3，可配置）+ 6 个执行角色 / 主会话与它们的提示词。
      * 主会话派活前先看这里的名额，用户也能一眼看到"现在还能拉起几个智能体"。
      */
     function AgentsTab(props) {
       const eng = props.engagement
       const refreshKey = props.refreshKey || 0
+      const sid = props.session || null
       const [roles, setRoles] = React.useState(null)
       const [err, setErr] = React.useState(null)
       const [openRole, setOpenRole] = React.useState('plan')
@@ -3708,17 +3864,20 @@ window.__ModuleLoader__.load({
           setErr(null)
           if (r.roles) setRoles(r.roles)
         }, (e) => { setBusy(false); setErr(String((e && e.message) || e)) })
-        /* 并发名额按"当前跑着的子智能体"算；host 侧读 subagents 注册表 */
-        api({ op: 'agentsStatus' }).then((r) => {
+        /* 并发名额按"当前跑着的子智能体"算；带 session 让 host 只统计当前根会话
+           （与 redteam_agent_slot 的按根会话闸门同口径；全局数字另给） */
+        api({ op: 'agentsStatus', session: sid || undefined }).then((r) => {
           if (r && r.ok !== false) setConcurrency(r)
-        }, () => {})
+          else setConcurrency(null)
+        }, () => { setConcurrency(null) })
       }
-      React.useEffect(load, [eng, refreshKey])
+      React.useEffect(load, [eng, refreshKey, sid])
 
       const list = roles || []
       const current = list.find((x) => x.role === openRole) || list[0]
       const used = concurrency ? concurrency.used : null
       const max = concurrency ? concurrency.max : 3
+      const globalUsed = concurrency && concurrency.global ? concurrency.global.used : null
       return h('div', { className: 'rt-main' },
         h('div', { className: 'rt-toolbar' },
           h('span', { style: { fontWeight: 600 } }, '作战智能体'),
@@ -3726,6 +3885,12 @@ window.__ModuleLoader__.load({
           used === null
             ? h('span', { className: 'rt-tag' }, '占用未知')
             : h('span', { className: 'rt-tag' + (used >= max ? ' rt-tag-warn' : ' rt-tag-live') }, '在跑 ' + used + ' / 剩余 ' + Math.max(max - used, 0)),
+          globalUsed !== null && globalUsed !== used
+            ? h('span', {
+                className: 'rt-tag',
+                title: '全局所有会话在跑 ' + globalUsed + ' 个；面板只统计当前会话（靶标）名额，与 redteam_agent_slot 闸门口径一致',
+              }, '全局在跑 ' + globalUsed)
+            : null,
           h('div', { className: 'rt-spacer' }),
           h('button', { className: 'rt-btn', disabled: busy, onClick: load }, busy ? '读取中…' : '刷新')),
         h('div', { className: 'rt-pane' },
@@ -3749,14 +3914,11 @@ window.__ModuleLoader__.load({
               h('br'),
               '· 每个会话有**自己的靶标绑定**：多会话并行不会把报告写串（子智能体继承父会话的靶标）。')),
           h('div', { className: 'rt-card' },
-            h('h4', null, '六个角色'),
+            h('h4', null, '角色分工（6 个执行角色 + 主会话）'),
             h('div', { style: { fontSize: 12, lineHeight: 1.8 } },
-              '① 信息收集 `recon` —— 只收集资产，把单位资产收集完整（含边缘与未备案资产）', h('br'),
-              '② 资产梳理 `assess` —— 一条一条过，评易打性并全部落库', h('br'),
-              '③ 漏洞发现 `vuln-scan` —— 先查库去重 → Nday/1day 优先 → 接口未授权探测', h('br'),
-              '④ 漏洞利用 `exploit` —— 先拿服务器权限（冰蝎/哥斯拉马）+ 建 suo5 隧道，再打其它得分项', h('br'),
-              '⑤ 内网渗透 `internal` —— 走隧道，自己按 ①②③④ 四个子阶段做内网（叶子节点，不派活）', h('br'),
-              '⑥ 主会话 `plan` —— 只做计划、派活、汇总、汇报，不动手')),
+              ROLE_ORDER.concat(['plan']).map((code, i) => h(React.Fragment, { key: 'role' + code },
+                i > 0 ? h('br') : null,
+                ROLE_NUM[i] + ' ' + ROLE_TITLES[code] + ' `' + code + '` —— ' + ROLE_BRIEF[code])))),
           h(ConcurrencyCard, { concurrency, onSaved: load }),
           h('details', { className: 'rt-card' },
             h('summary', { style: { cursor: 'pointer', fontWeight: 600 } },
@@ -3818,12 +3980,18 @@ window.__ModuleLoader__.load({
           + '建议从 2–3 开始，只有在确认 Key 的额度足够、任务之间确实互不依赖时才调大。'))
     }
 
+    /* 重启后等待重连：旧行为是固定 6 秒后 reload 一次，DSH 启动稍慢页面就停在"连接失败"。
+       现在按退避轮询 /redteam/api（version），确认新进程起来后再刷新；最多等 90 秒。 */
+    const RECONNECT_TIMEOUT_MS = 90000
+    const RECONNECT_START_DELAY_MS = 1500
+    const RECONNECT_MAX_DELAY_MS = 5000
+
     /**
      * 版本显示 + 自动更新按钮。
      *
      * 行为：挂载时静默查一次最新版本（GitHub Release），有新版本就把按钮点亮成
      * 「有新版本 vX」；点击弹出确认框（当前版本 / 最新版本 / 安装位置 / 阻塞项），
-     * 确认后由 host 侧执行 安装 → 重启 dsh web（页面会断开，重启后刷新即可）。
+     * 确认后由 host 侧执行 安装 → 重启 dsh web（页面会断开，随后自动轮询重连）。
      */
     function VersionBar(props) {
       const [info, setInfo] = React.useState(null)
@@ -3831,7 +3999,11 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = React.useState(false)
       const [open, setOpen] = React.useState(false)
       const [msg, setMsg] = React.useState(null)
-      const [countdown, setCountdown] = React.useState(0)
+      const [reconnecting, setReconnecting] = React.useState(false)
+      const [reconnect, setReconnect] = React.useState(null)
+      const expectedVersionRef = React.useRef('')
+      const restartLogRef = React.useRef('')
+      const dialogRef = React.useRef(null)
 
       const check = (silent) => {
         if (!silent) setBusy(true)
@@ -3853,21 +4025,120 @@ window.__ModuleLoader__.load({
       }
       React.useEffect(() => { check(true) }, [])
 
+      /* 更新确认弹窗的无障碍：焦点移入弹窗、Esc 关闭、Tab 在弹窗内循环、关闭后把焦点还回去。 */
+      React.useEffect(() => {
+        if (!open) return undefined
+        const doc = typeof document !== 'undefined' ? document : null
+        const prevFocus = doc && doc.activeElement ? doc.activeElement : null
+        const box = dialogRef.current
+        let focusables = []
+        const refresh = () => {
+          focusables = []
+          if (box && typeof box.querySelectorAll === 'function') {
+            try {
+              focusables = Array.from(box.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'))
+                .filter((el) => el && !el.disabled)
+            } catch (e) { focusables = [] }
+          }
+        }
+        const focusEl = (el) => { try { if (el && typeof el.focus === 'function') el.focus() } catch (e) { /* 忽略 */ } }
+        const onKey = (e) => {
+          if (!e) return
+          if (e.key === 'Escape') {
+            if (typeof e.preventDefault === 'function') e.preventDefault()
+            if (typeof e.stopPropagation === 'function') e.stopPropagation()
+            setOpen(false)
+            return
+          }
+          if (e.key !== 'Tab') return
+          refresh()
+          if (focusables.length === 0) { if (box) focusEl(box); return }
+          const first = focusables[0]
+          const last = focusables[focusables.length - 1]
+          const active = doc && doc.activeElement ? doc.activeElement : null
+          const inside = !!(box && typeof box.contains === 'function' && active && box.contains(active))
+          if (e.shiftKey) {
+            if (!inside || active === first) {
+              if (typeof e.preventDefault === 'function') e.preventDefault()
+              focusEl(last)
+            }
+          } else if (!inside || active === last) {
+            if (typeof e.preventDefault === 'function') e.preventDefault()
+            focusEl(first)
+          }
+        }
+        if (doc && typeof doc.addEventListener === 'function') doc.addEventListener('keydown', onKey)
+        refresh()
+        focusEl(focusables[0] || box)
+        return () => {
+          if (doc && typeof doc.removeEventListener === 'function') doc.removeEventListener('keydown', onKey)
+          focusEl(prevFocus)
+        }
+      }, [open])
+
+      React.useEffect(() => {
+        if (!reconnecting) return undefined
+        let alive = true
+        let timer = null
+        let attempt = 0
+        let sawDown = false
+        const startedAt = Date.now()
+        const scheduleNext = () => {
+          if (!alive) return
+          attempt += 1
+          const elapsed = Date.now() - startedAt
+          if (elapsed >= RECONNECT_TIMEOUT_MS) {
+            setReconnect({ timedOut: true, attempt: attempt, elapsed: elapsed })
+            setReconnecting(false)
+            return
+          }
+          setReconnect({ attempt: attempt, elapsed: elapsed, timedOut: false })
+          const delay = Math.min(1000 + attempt * 1000, RECONNECT_MAX_DELAY_MS)
+          timer = window.setTimeout(tick, delay)
+        }
+        const tick = () => {
+          if (!alive) return
+          api({ op: 'version' }).then((v) => {
+            if (!alive) return
+            const expected = expectedVersionRef.current
+            const seen = v && v.plugin && v.plugin.version ? String(v.plugin.version) : (v && v.current ? String(v.current) : '')
+            /* 还是旧进程（版本没对上）：它随时会退出，继续等新进程起来 */
+            if (expected && seen && seen !== expected) { scheduleNext(); return }
+            /* 旧进程可能还没退出：至少观察到一次失败或过了几秒，才认为新进程已接管 */
+            if (!sawDown && Date.now() - startedAt < 4000) { scheduleNext(); return }
+            window.location.reload()
+          }, (e) => {
+            if (!alive) return
+            if (e && e.status === 401) {
+              /* 服务已起来但当前页面未通过认证：刷新也会 401，交给用户手动重新登录 */
+              setReconnect({ timedOut: true, authFailed: true, attempt: attempt })
+              setReconnecting(false)
+              return
+            }
+            sawDown = true
+            scheduleNext()
+          })
+        }
+        timer = window.setTimeout(tick, RECONNECT_START_DELAY_MS)
+        return () => { alive = false; if (timer !== null) window.clearTimeout(timer) }
+      }, [reconnecting])
+
       const apply = () => {
         setBusy(true)
         setMsg(null)
         api({ op: 'updateApply', target: (info && info.latest) || undefined }).then((r) => {
           setBusy(false)
           if (!r || r.ok === false) { setMsg({ err: (r && r.error) || '更新失败' }); return }
-          setMsg({ ok: '已安装 ' + (r.installed || '') + '，正在重启 dsh web…' })
-          /* 重启会断开这个页面：倒计时提示用户稍后刷新 */
-          setCountdown(6)
-          const t = setInterval(() => {
-            setCountdown((n) => {
-              if (n <= 1) { clearInterval(t); window.location.reload(); return 0 }
-              return n - 1
-            })
-          }, 1000)
+          expectedVersionRef.current = String(r.installed || (info && info.latest) || '')
+          restartLogRef.current = r.restart && r.restart.log ? String(r.restart.log) : ''
+          /* bundle 登记失败不能静默：重启后插件可能根本不加载，必须在界面明示 */
+          const bundleWarn = r.bundleRegistered === 'failed'
+            ? '⚠️ 未能把插件登记进 profile 的 dsh.profile.bundles：重启后控制台可能不会自动加载，请检查 profile 配置。'
+            : ''
+          const okMsg = '已安装 ' + (r.installed || '') + '，正在重启 dsh web…'
+          setMsg(bundleWarn ? { ok: okMsg, warn: bundleWarn } : { ok: okMsg })
+          setReconnect({ attempt: 0, elapsed: 0, timedOut: false })
+          setReconnecting(true)
         }, (e) => { setBusy(false); setMsg({ err: String((e && e.message) || e) }) })
       }
 
@@ -3878,7 +4149,7 @@ window.__ModuleLoader__.load({
       const notes = (info && info.notes) || []
       const mode = info && info.install ? info.install.mode : null
 
-      return h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 6 } },
+      return h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: 6 } },
         h('span', {
           className: 'rt-tag' + (hasNew ? ' rt-tag-warn' : ''),
           title: ('当前版本 ' + (current || '未知') + (latest ? '\n最新版本 ' + latest : '')
@@ -3896,9 +4167,13 @@ window.__ModuleLoader__.load({
               title: '重新检查 npm 上的最新版本',
             }, busy ? '检查中…' : '检查更新'),
         open
-          ? h('div', { className: 'rt-modal', 'aria-hidden': 'true', onClick: () => setOpen(false) },
-              h('div', { className: 'rt-modal-box', onClick: (e) => e.stopPropagation() },
-                h('h4', { style: { marginTop: 0 } }, '更新 RedTeam 模式'),
+          ? h('div', { className: 'rt-modal', onClick: () => setOpen(false) },
+              h('div', {
+                className: 'rt-modal-box', role: 'dialog', 'aria-modal': 'true',
+                'aria-labelledby': 'rt-update-modal-title', tabIndex: -1, ref: dialogRef,
+                onClick: (e) => e.stopPropagation(),
+              },
+                h('h4', { id: 'rt-update-modal-title', style: { marginTop: 0 } }, '更新 RedTeam 模式'),
                 h('div', { className: 'rt-kv' }, h('b', null, '当前版本'), h('span', null, current || '未知')),
                 h('div', { className: 'rt-kv' }, h('b', null, '最新版本'), h('span', null, latest || '未知')),
                 h('div', { className: 'rt-kv' }, h('b', null, '安装方式'),
@@ -3914,21 +4189,30 @@ window.__ModuleLoader__.load({
                 notes.length
                   ? h('div', { className: 'rt-foot', style: { padding: '4px 0' } }, notes.map((n, i) => h('div', { key: 'n' + i }, n)))
                   : null,
+                err ? h('div', { className: 'rt-err' }, err) : null,
                 h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)', margin: '8px 0' } },
-                  '更新过程：安装新版本 → 自动重启 dsh web（当前页面会断开，约 5–10 秒后自动刷新）。'
+                  '更新过程：安装新版本 → 自动重启 dsh web（页面会断开，随后自动轮询重连；通常 5–15 秒，最多等待约 90 秒）。'
                   + '重启前会检查有没有智能体在跑，有就拦住不动。'),
-                msg ? h('div', { className: msg.err ? 'rt-err' : 'rt-foot' }, msg.err || msg.ok) : null,
-                countdown > 0
-                  ? h('div', { className: 'rt-foot' }, 'dsh web 正在重启，' + countdown + ' 秒后自动刷新页面…')
+                msg ? h('div', { className: msg.err ? 'rt-err' : msg.warn ? 'rt-hint' : 'rt-foot' }, msg.err || msg.warn || msg.ok) : null,
+                reconnect !== null
+                  ? h('div', { className: reconnect.timedOut ? 'rt-err' : 'rt-foot', style: { marginTop: 4 } },
+                      reconnect.timedOut
+                        ? (reconnect.authFailed
+                            ? 'dsh web 已重启，但当前页面登录状态已失效：请手动刷新页面并重新登录 DSH。'
+                            : '等待 dsh web 重启超时（已等待约 ' + Math.round(RECONNECT_TIMEOUT_MS / 1000) + ' 秒）：'
+                              + (restartLogRef.current ? '请查看重启日志 ' + restartLogRef.current + '，' : '请查看重启日志，')
+                              + '或手动刷新页面。')
+                        : 'dsh web 正在重启，正在等待新进程就绪并自动重连…'
+                          + (reconnect.attempt ? '（第 ' + reconnect.attempt + ' 次重试）' : ''))
                   : null,
                 h('div', { style: { display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 10 } },
                   h('button', { className: 'rt-btn', onClick: () => setOpen(false) }, '关闭'),
                   h('button', {
                     className: 'rt-btn rt-btn-primary',
-                    disabled: busy || blockers.length > 0,
+                    disabled: busy || reconnecting || blockers.length > 0,
                     title: (mode === 'dev' || mode === 'source') ? '把 npm 发布版装进 profile（本地源码改动不再生效）' : blockers.length ? '先解决上面的阻塞项' : '安装并重启',
                     onClick: apply,
-                  }, busy ? '更新中…' : '一键更新并重启'))))
+                  }, busy ? '更新中…' : reconnecting ? '等待重启…' : '一键更新并重启'))))
           : null)
     }
 
@@ -3959,6 +4243,16 @@ window.__ModuleLoader__.load({
       const pa = prev.at || ''
       const ca = cur.at || ''
       return ca !== '' && ca !== pa && ca > pa
+    }
+    /**
+     * 取某个页签对应的摘要段。
+     * 「凭据与文件」页签在 store 里对应 `artifacts`（凭据 + 访问会话 + 攻击文件，F6）；
+     * 旧 store 还没有这一段时回退到 `attackfiles`，避免升级窗口期该页签永远不亮红点。
+     */
+    const digestSectionOf = (digest, tab) => {
+      if (!digest || typeof digest !== 'object') return null
+      if (tab === 'artifacts') return digest.artifacts || digest.attackfiles || null
+      return digest[tab] || null
     }
 
     function Panel() {
@@ -4027,9 +4321,11 @@ window.__ModuleLoader__.load({
 
       const refreshList = (selectId) => {
         api({ op: 'bootstrap' }).then((b) => {
+          if (!b || b.ok === false) { setErr((b && b.error) || '刷新靶标名册失败'); return }
+          setErr(null)
           setEngagements((b && b.engagements) || [])
           if (selectId) { setEng(selectId); loadSnapshot(selectId) }
-        }, () => {})
+        }, (e) => setErr(String((e && e.message) || e)))
       }
 
       /* 自动选中某个靶标 = 跟随会话（不是用户手点）：同时清掉本会话的手选标记 */
@@ -4175,7 +4471,7 @@ window.__ModuleLoader__.load({
             return fresh
           })()
           const next = Object.assign({}, base)
-          const cur = digest && digest[tab]
+          const cur = digestSectionOf(digest, tab)
           if (cur) next[tab] = { count: Number(cur.count || 0), at: cur.at || null }
           saveUnread(eng, next)
           return next
@@ -4185,11 +4481,14 @@ window.__ModuleLoader__.load({
       const unreadOf = (tab) => {
         if (!eng || !digest) return false
         if (!seen) return false
-        return digestHasNew(seen[tab], digest[tab])
+        return digestHasNew(seen[tab], digestSectionOf(digest, tab))
       }
 
       const stats = (snapshot && snapshot.stats) || {}
       const tabs = [
+        /* 「态势」分区自己也有一个二级页签：否则默认进入 overview 时二级 tablist 里
+           没有任何可见页签，aria-selected=true 会落在一个被 display:none 隐藏的元素上。 */
+        ['overview', '态势总览'],
         ['assets', '资产测绘'], ['agents', '智能体'], ['sessions', '会话隧道'],
         ['artifacts', '凭据与文件'],
         ['findings', '漏洞战果'],
@@ -4198,7 +4497,7 @@ window.__ModuleLoader__.load({
         /* 「智能体提示词」已并入「智能体」页：并发数量配置与角色提示词编辑在同一处 */
         ['skills', '技能库'],
       ]
-      /* 5 个一级分区；二级仍是原来的 9 个页签。一级只负责分组，不重复渲染业务页。 */
+      /* 5 个一级分区；二级 = 态势总览 + 原来的 9 个业务页签。一级只负责分组，不重复渲染业务页。 */
       const TAB_GROUPS = [
         { key: 'overview', label: '态势', tabs: ['overview'] },
         { key: 'assets', label: '资产', tabs: ['assets'] },
@@ -4232,7 +4531,7 @@ window.__ModuleLoader__.load({
          传的是**会话绑定的靶标**（boundEng）而不是面板当前显示的那个：用户手选
          去看别的单位时，知识库仍应对齐"本会话在打的单位"这份语境。 */
       else if (st.tab === 'overview') body = h(OverviewTab, {
-        engagement: eng, snapshot: snapshot, refreshKey: refreshKey,
+        engagement: eng, snapshot: snapshot, refreshKey: refreshKey, session: sid,
         onGo: (tab) => goTab(tab),
       })
       else if (st.tab === 'artifacts') body = h(ArtifactsTab, { engagement: eng, refreshKey: refreshKey })
@@ -4254,14 +4553,14 @@ window.__ModuleLoader__.load({
       } else if (st.tab === 'assets') body = h(AssetsTab, { engagement: eng, snapshot: snapshot, refreshKey: refreshKey, onRefresh: refreshAll, onData: () => loadSnapshot(eng) })
       /* 「当前测试」已并入资产测绘页（左侧 C 段分组同级入口），旧的 #testing 链接落到资产页 */
       else if (st.tab === 'testing') body = h(AssetsTab, { engagement: eng, snapshot: snapshot, refreshKey: refreshKey, onRefresh: refreshAll, onData: () => loadSnapshot(eng) })
-      else if (st.tab === 'agents') body = h(AgentsTab, { engagement: eng, refreshKey: refreshKey })
+      else if (st.tab === 'agents') body = h(AgentsTab, { engagement: eng, refreshKey: refreshKey, session: sid })
       else if (st.tab === 'sessions') body = h(SessionTab, { engagement: eng, refreshKey: refreshKey })
       else if (st.tab === 'findings') body = h(FindingsTab, { engagement: eng, refreshKey: refreshKey })
       else if (st.tab === 'report') body = h(ReportTab, { engagement: eng, refreshKey: refreshKey })
       /* 「攻击文件」已并入漏洞战果页（子页签 + 每条漏洞详情里的关联文件），旧链接落到漏洞战果 */
       else if (st.tab === 'attackfiles') body = h(FindingsTab, { engagement: eng, refreshKey: refreshKey })
       else if (st.tab === 'scores') body = h(ScoreTab, { engagement: eng, refreshKey: refreshKey })
-      else if (st.tab === 'prompts') body = h(AgentsTab, { engagement: eng, refreshKey: refreshKey })
+      else if (st.tab === 'prompts') body = h(AgentsTab, { engagement: eng, refreshKey: refreshKey, session: sid })
       else body = h(SkillsTab, { engagement: eng, refreshKey: refreshKey })
 
       const shellProps = full
@@ -4342,9 +4641,9 @@ window.__ModuleLoader__.load({
           full ? null : h('button', { className: 'rt-btn', title: '收起面板（对话列恢复全宽）', onClick: () => setUI({ open: false }) }, '收起')),
         /* 页签栏用标准 tablist/tab 角色：读屏软件据此播报「第几个页签、是否选中」。
            键盘用户 Tab 进来后可用 Enter/Space 切换（由 clickable 提供）。 */
-        /* 一级：5 个分区，只切换分组；二级：9 个业务页签，隐藏不属于当前分区的。
-           二级全部保留在 DOM 里（display:none），这样键盘/读屏的 tab 语义仍是 9 个，
-           测试也能按标签直接点到任意页签。 */
+        /* 一级：5 个分区，只切换分组；二级：态势总览 + 9 个业务页签，隐藏不属于当前分区的。
+           二级全部保留在 DOM 里（display:none），每个分区至少有一个自己的页签（overview 也有
+           「态势总览」），因此 aria-selected=true 始终落在可见的 tab 上；测试也能按标签点到任意页签。 */
         h('div', { className: 'rt-tabs rt-tabs-groups', role: 'navigation', 'aria-label': '控制台分区' },
           TAB_GROUPS.map((g) => {
             const on = activeGroup.key === g.key
@@ -4467,6 +4766,12 @@ window.__ModuleLoader__.load({
     /* 纯函数导出：单测直接验"文件名 / 会话标题 / 靶标名"的匹配规则（见 test/session-root.test.mjs） */
     exports.squashName = squashName
     exports.engagementByTitle = engagementByTitle
+    /* 桥接与常量导出：单测直接验 api() 的错误语义与角色标签（见 test/remaining-ui.test.mjs） */
+    exports.api = api
+    exports.API_UNAUTHORIZED_MESSAGE = API_UNAUTHORIZED_MESSAGE
+    exports.ROLE_TITLES = ROLE_TITLES
+    exports.ROLE_LABEL = ROLE_LABEL
+    exports.ROLE_ORDER = ROLE_ORDER
     return module.exports
   },
 })

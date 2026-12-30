@@ -116,27 +116,63 @@ function sourceRootsOf(ctx, exec) {
 }
 
 /**
+ * 从宿主会话注册表（`ctx.get('sessions')`）建立 id → 会话节点索引。
+ * 读不到注册表（旧宿主 / 测试桩）时返回空 Map，调用方回退到旧的 `.store` 链。
+ */
+function sessionIndex(ctx) {
+  const byId = new Map()
+  try {
+    const sessions = ctx && typeof ctx.get === 'function' ? ctx.get('sessions') : undefined
+    if (sessions === undefined || sessions === null || typeof sessions.list !== 'function') return byId
+    const list = sessions.list()
+    for (const node of Array.isArray(list) ? list : []) {
+      if (node === undefined || node === null) continue
+      const id = node.id !== undefined && node.id !== null
+        ? String(node.id)
+        : (node.header && node.header.id !== undefined && node.header.id !== null ? String(node.header.id) : '')
+      if (id === '') continue
+      byId.set(id, node.id === undefined || node.id === null ? { ...node, id } : node)
+    }
+  } catch { /* 注册表不可用：退回 .store 链 */ }
+  return byId
+}
+
+/**
  * 解析"根会话"：一路沿 parentSession 走到最顶层的会话 id。
  * 主会话派出的子智能体因此共享同一个绑定键，而**不同主会话之间天然隔离**。
  * 顺手把沿途会话 id 都返回，便于把绑定缓存到子会话上。
+ *
+ * 优先读宿主会话注册表 `ctx.get('sessions').list()` 的 `header.parentSession` 链
+ * （与 UI 的 `resolveRootSessionId` 同一口径）：这样即使当前会话对象没有 `.store`，
+ * 多层嵌套（root → child → grand）也能上溯到真正的根会话；注册表不可用时再退回
+ * 旧的 `session.store.get(parentId)` 兜底。
  */
-function resolveRootSession(session) {
+function resolveRootSession(session, ctx) {
   const chain = []
+  const byId = sessionIndex(ctx)
   let cur = session
   let guard = 0
   while (cur !== undefined && cur !== null && guard < 64) {
     const info = sessionInfoOf({ agent: { session: cur } })
     if (info.id === undefined) break
     chain.push(info.id)
-    if (info.parentId === undefined || info.parentId === '') break
-    let parent
-    try {
-      const store = cur.store
-      parent = store && typeof store.get === 'function' ? store.get(info.parentId) : undefined
-    } catch { parent = undefined }
+    /* 当前 id 在注册表里时以注册表节点的 header.parentSession 为准（与 UI 同一口径）：
+       即使传入的 exec 会话对象是精简副本、没带 parentSession，也能沿注册表上溯。 */
+    const registered = byId.get(info.id)
+    const parentId = registered !== undefined && registered !== null
+      ? sessionInfoOf({ agent: { session: registered } }).parentId
+      : info.parentId
+    if (parentId === undefined || parentId === '') break
+    let parent = byId.get(parentId)
     if (parent === undefined || parent === null) {
-      /* 父会话不在内存里（被回收 / 冷启动）：父 id 本身就是稳定的根键 */
-      return { rootId: info.parentId, chain: chain.concat([info.parentId]) }
+      try {
+        const store = cur.store
+        parent = store && typeof store.get === 'function' ? store.get(parentId) : undefined
+      } catch { parent = undefined }
+    }
+    if (parent === undefined || parent === null) {
+      /* 父会话不在注册表/内存里（被回收 / 冷启动）：父 id 本身就是稳定的根键 */
+      return { rootId: parentId, chain: chain.concat([parentId]) }
     }
     cur = parent
     guard += 1
@@ -145,10 +181,10 @@ function resolveRootSession(session) {
 }
 
 /** 绑定键 + 会话链。 */
-function bindingKeyOf(exec) {
+function bindingKeyOf(exec, ctx) {
   const info = sessionInfoOf(exec)
   if (info.id === undefined) return { rootId: undefined, sessionId: undefined, chain: [] }
-  const resolved = resolveRootSession(info.session)
+  const resolved = resolveRootSession(info.session, ctx)
   const rootId = resolved.rootId === undefined ? info.id : resolved.rootId
   return { rootId, sessionId: info.id, chain: resolved.chain }
 }
@@ -162,9 +198,9 @@ function bindingKeyOf(exec) {
  * 抛错而不是"随便挑一个"是刻意的：多会话并行时挑错靶标 = 把 A 单位的成果写进
  * B 单位的库、A 的报告里出现 B 的数据（这正是要多会话隔离的原因）。
  */
-function resolveEngagement(store, exec, explicit) {
+function resolveEngagement(store, exec, explicit, ctx) {
   if (typeof explicit === 'string' && explicit.length > 0) return explicit
-  const { rootId, sessionId, chain } = bindingKeyOf(exec)
+  const { rootId, sessionId, chain } = bindingKeyOf(exec, ctx)
   const keys = Array.from(new Set([rootId, sessionId, ...chain].filter(Boolean)))
   for (const key of keys) {
     const bound = bindings.get(key)
@@ -182,14 +218,14 @@ function resolveEngagement(store, exec, explicit) {
         )
       }
       for (const key of keys) bindings.set(key, active)
-      recordSessionBinding(store, exec, active)
+      recordSessionBinding(store, exec, active, undefined, ctx)
       return active
     }
   }
   const list = store.listEngagements()
   if (list.length === 1) {
     for (const key of keys) bindings.set(key, list[0].id)
-    recordSessionBinding(store, exec, list[0].id, list[0].name)
+    recordSessionBinding(store, exec, list[0].id, list[0].name, ctx)
     return list[0].id
   }
   throw new Error('尚未绑定靶标：请先调用 redteam_engagement_open 传入靶标单位名称')
@@ -200,9 +236,9 @@ function resolveEngagement(store, exec, explicit) {
  * @param exec - 工具执行上下文（取会话链）。
  * @param store - 资产库实例（读面板「跟随会话」用的落盘绑定）。
  */
-function bindingViewOf(exec, store) {
+function bindingViewOf(exec, store, ctx) {
   const info = sessionInfoOf(exec)
-  const { rootId, chain } = bindingKeyOf(exec)
+  const { rootId, chain } = bindingKeyOf(exec, ctx)
   return {
     session_id: info.id ?? null,
     parent_session: info.parentId ?? null,
@@ -258,8 +294,8 @@ const text = (value) => [{ type: 'text', text: typeof value === 'string' ? value
 const ROLE_HINT = '角色 code：' + ROLE_ORDER.map((r) => '`' + r + '`（' + ROLE_TITLES[r] + '）').join('、')
 
 /** 当前会话的绑定键（根会话 + 本会话 + 父链），用于把绑定写全。 */
-function bindKeysOf(exec) {
-  const { rootId, sessionId, chain } = bindingKeyOf(exec)
+function bindKeysOf(exec, ctx) {
+  const { rootId, sessionId, chain } = bindingKeyOf(exec, ctx)
   return Array.from(new Set([rootId, sessionId, ...chain].filter(Boolean)))
 }
 
@@ -273,9 +309,9 @@ function bindKeysOf(exec) {
  * 只写**根会话**键：子智能体沿父链继承，面板解析到根会话后落到同一个键上。
  * 写失败不影响工具本身的返回值（面板大不了回落到"最后一次绑定的靶标"）。
  */
-function recordSessionBinding(store, exec, engagementId, name) {
+function recordSessionBinding(store, exec, engagementId, name, ctx) {
   if (typeof store.setSessionBinding !== 'function') return
-  const { rootId, sessionId } = bindingKeyOf(exec)
+  const { rootId, sessionId } = bindingKeyOf(exec, ctx)
   const key = rootId || sessionId
   if (key === undefined || key === null || key === '') return
   try {
@@ -453,12 +489,20 @@ function isWorkerPreset(preset) {
 }
 
 /**
- * 产出这条记录的智能体角色：显式传的优先，否则默认按主会话记账。
+ * 产出这条记录的智能体角色：显式传的优先（agent → recorded_by → created_by），
+ * 否则默认按主会话记账。
  * 这个值会写进库里的 `agent` 列，报告里"这一步是谁做的"就靠它。
+ *
+ * 为什么要把 recorded_by / created_by 也算进来：有些工具沿用了这些字段名，
+ * 调用方显式传了 `created_by` 时不能再被默认值 `plan` 覆盖。
  */
 function agentOf(args) {
-  const raw = typeof args.agent === 'string' ? args.agent.trim() : ''
-  return raw !== '' ? raw : PLANNER_ROLE
+  const source = args || {}
+  for (const key of ['agent', 'recorded_by', 'created_by']) {
+    const raw = typeof source[key] === 'string' ? source[key].trim() : ''
+    if (raw !== '') return raw
+  }
+  return PLANNER_ROLE
 }
 
 
@@ -698,6 +742,50 @@ const AGENT_PARAM = {
     + '。报告里会按它标注"这一步是谁做的"，不填按主会话记账。',
 }
 
+/* 马类型与 store 对齐：交付要求冰蝎/哥斯拉；其它形式用 custom（other 是同义别名，
+   等价按 custom 入库）。antSword/antsword 与哥斯拉/冰蝎一样归为可识别的客户端类型。 */
+const WEBSHELL_SHELL_TYPES = ['godzilla', 'behinder', 'antSword', 'antsword', 'custom', 'other']
+const WEBSHELL_SHELL_TYPE_ALIASES = {
+  godzilla: 'godzilla',
+  behinder: 'behinder',
+  antsword: 'antSword',
+  custom: 'custom',
+  other: 'custom',
+}
+
+/** 校验并规范化 webshell shell_type（execute 兜底，不依赖宿主先跑 schema 枚举）。 */
+function canonicalShellType(value) {
+  const raw = typeof value === 'string' ? value.trim() : ''
+  if (raw === '') {
+    throw new Error('redteam_webshell_add.shell_type required：必须填 godzilla / behinder / antSword / custom（other 等价于 custom）。')
+  }
+  const canonical = WEBSHELL_SHELL_TYPE_ALIASES[raw.toLowerCase()]
+  if (canonical === undefined) {
+    throw new Error('webshell shell_type 非法：' + JSON.stringify(value)
+      + '。合法值：' + WEBSHELL_SHELL_TYPES.join(' / ') + '（other 与 custom 等价，都表示其它形式）。')
+  }
+  return canonical
+}
+
+const BAD_INPUT_HINT = '这是参数或对象标识的问题：核对参数名与取值（可用对应的 *_list / *_query 工具先看实际 id），修正后重试。'
+const FAILED_HINT = '工具执行失败，错误原文见 error 字段；不要静默跳过，先向用户或指挥者说明卡点。'
+
+/**
+ * 结构化失败返回（统一形状）：`{ ok:false, error, error_kind, hint }`。
+ * 抛错路径由 withStructuredErrors 走这里，直接 `return { ok:false }` 的位置也走这里，
+ * 保证模型拿到的失败结构完全一致（此前两种形态并存，模型处理策略不统一）。
+ */
+function failResult(error, errorKind = 'failed', hint, extra = {}) {
+  const kind = errorKind === 'bad_input' ? 'bad_input' : 'failed'
+  return JSON.stringify({
+    ok: false,
+    error,
+    error_kind: kind,
+    hint: hint || (kind === 'bad_input' ? BAD_INPUT_HINT : FAILED_HINT),
+    ...extra,
+  }, null, 2)
+}
+
 /**
  * 把 store 层抛出的异常统一收敛成结构化的失败返回。
  *
@@ -718,14 +806,7 @@ function withStructuredErrors(tool) {
         const message = error && error.message ? error.message : String(error)
         /* 参数类错误（非法值/缺必填）与"找不到对象"分开提示，模型据此决定重试还是放弃 */
         const kind = /非法|invalid|required|不能为空|not found|不存在/i.test(message) ? 'bad_input' : 'failed'
-        return JSON.stringify({
-          ok: false,
-          error: message,
-          error_kind: kind,
-          hint: kind === 'bad_input'
-            ? '这是参数或对象标识的问题：核对参数名与取值（可用对应的 *_list / *_query 工具先看实际 id），修正后重试。'
-            : '工具执行失败，错误原文见 error 字段；不要静默跳过，先向用户或指挥者说明卡点。',
-        }, null, 2)
+        return failResult(message, kind)
       }
     },
   })
@@ -742,7 +823,7 @@ function withStructuredErrors(tool) {
  * 只裁真正的越界写操作与管理操作；读工具、score_list、asset_query 等尽量保留，
  * 避免角色因为缺一个查询工具而卡住。profile 参数没被宿主传进来时回退 all。
  */
-const PROFILE_EXCLUDES = {
+export const PROFILE_EXCLUDES = {
   recon: new Set([
     'redteam_asset_assess', 'redteam_vuln_add', 'redteam_vuln_update',
     'redteam_credential_add', 'redteam_access_add', 'redteam_webshell_add', 'redteam_webshell_update',
@@ -851,10 +932,10 @@ export function apply(ctx, config = {}) {
     async execute(args, exec) {
       /* bindCurrent: false —— 不动全局「当前靶标」指针：多会话并行时那个指针是串写的根源 */
       const engagement = store.openEngagement(args.target, args.scope, { bindCurrent: false })
-      const keys = bindKeysOf(exec)
+      const keys = bindKeysOf(exec, ctx)
       for (const key of keys) bindings.set(key, engagement.id)
-      recordSessionBinding(store, exec, engagement.id, engagement.name)
-      const view = bindingViewOf(exec, store)
+      recordSessionBinding(store, exec, engagement.id, engagement.name, ctx)
+      const view = bindingViewOf(exec, store, ctx)
       return JSON.stringify({
         ok: true,
         engagement,
@@ -877,24 +958,33 @@ export function apply(ctx, config = {}) {
       const list = store.listEngagements()
       const wanted = typeof args.engagement === 'string' ? args.engagement.trim() : ''
       if (wanted === '') {
-        return JSON.stringify({
-          ok: false,
-          candidates: list.map((e) => ({ id: e.id, name: e.name, created_at: e.created_at, stats: e.stats })),
-          note: '请传 engagement（靶标 id 或单位名称）完成绑定。',
-        }, null, 2)
+        return failResult(
+          'redteam_session_bind.engagement required：请传靶标 id 或单位名称完成绑定。',
+          'bad_input',
+          '不传 engagement 只列出候选；从 candidates 里选一个 id 或名称再调用。',
+          {
+            candidates: list.map((e) => ({ id: e.id, name: e.name, created_at: e.created_at, stats: e.stats })),
+            note: '请传 engagement（靶标 id 或单位名称）完成绑定。',
+          },
+        )
       }
       const hit = list.find((e) => e.id === wanted)
         || list.find((e) => String(e.name) === wanted)
         || list.find((e) => String(e.name).includes(wanted))
       if (hit === undefined) {
-        return JSON.stringify({ ok: false, error: '靶标不存在：' + wanted, candidates: list.map((e) => e.id) }, null, 2)
+        return failResult(
+          '靶标不存在：' + wanted,
+          'bad_input',
+          '先用 redteam_session_bind（不传 engagement）查看候选，或 redteam_engagement_open 新建靶标后重试。',
+          { candidates: list.map((e) => e.id) },
+        )
       }
-      const keys = bindKeysOf(exec)
+      const keys = bindKeysOf(exec, ctx)
       for (const key of keys) bindings.set(key, hit.id)
-      recordSessionBinding(store, exec, hit.id, hit.name)
+      recordSessionBinding(store, exec, hit.id, hit.name, ctx)
       return JSON.stringify({
         ok: true, engagement: { id: hit.id, name: hit.name },
-        session: bindingViewOf(exec, store),
+        session: bindingViewOf(exec, store, ctx),
         note: '本会话已绑定到「' + hit.name + '」；后续工具与报告都只作用于它。',
       }, null, 2)
     },
@@ -909,7 +999,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const check = scopeCheck(store, id, args.target)
       const ok = check.status === 'in' || check.status === 'unscoped' || check.status === 'unresolved'
       return JSON.stringify({ ok, engagement: id, target: args.target, ...check }, null, 2)
@@ -922,7 +1012,7 @@ export function apply(ctx, config = {}) {
     parameters: {},
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(_args, exec) {
-      const view = bindingViewOf(exec, store)
+      const view = bindingViewOf(exec, store, ctx)
       const changed = view.bound_engagement !== null ? store.stats(view.bound_engagement) : null
       return JSON.stringify({
         ok: true, session: view, stats: changed,
@@ -943,10 +1033,11 @@ export function apply(ctx, config = {}) {
     async execute(args, exec) {
       const skills = ctx.get('skills')
       if (skills === undefined || skills === null || typeof skills.list !== 'function') {
-        return JSON.stringify({
-          ok: false,
-          error: '技能注册表不可用：无法做技能自检。请改用系统注入的 <available_skills> 清单人工核对，并向用户索要缺失的 key/资源。',
-        }, null, 2)
+        return failResult(
+          '技能注册表不可用：无法做技能自检。请改用系统注入的 <available_skills> 清单人工核对，并向用户索要缺失的 key/资源。',
+          'failed',
+          '确认 DSH 已加载 skills 服务/红队预设后重试；不要假装环境已就绪。',
+        )
       }
       /* 红队技能由本预设里的 skill-filesystem 按 scope 注册；不传 scope 只能看到 host 全局层
          （DSH 的技能服务只按 options.scope 叠层），会漏掉 38 个随包技能。 */
@@ -955,7 +1046,11 @@ export function apply(ctx, config = {}) {
       try {
         summaries = await skills.list(skillLookup)
       } catch (error) {
-        return JSON.stringify({ ok: false, error: '读取技能目录失败：' + (error && error.message ? error.message : String(error)) }, null, 2)
+        return failResult(
+          '读取技能目录失败：' + (error && error.message ? error.message : String(error)),
+          'failed',
+          '技能注册表读取异常：检查 DSH 日志与预设挂载后重试；不要静默跳过预检。',
+        )
       }
       const only = splitList(args.include)
       const unknownIncludes = only.filter((n) => !summaries.some((s) => s.name === n))
@@ -1119,7 +1214,7 @@ export function apply(ctx, config = {}) {
          不会自动跟着新版走；预检时明确报出来，避免“源码是新的、实际跑的是旧的”。 */
       let prompts = null
       try {
-        const view = bindingViewOf(exec, store)
+        const view = bindingViewOf(exec, store, ctx)
         const eng = view.bound_engagement ?? view.panel_follow_engagement
         if (eng !== null && eng !== undefined) {
           const roles = store.listPrompts(eng)
@@ -1135,9 +1230,12 @@ export function apply(ctx, config = {}) {
       } catch (error) {
         prompts = { error: error && error.message ? error.message : String(error) }
       }
+      /* ok 基于本次 checked 范围；include 有未知技能名、或一项红队技能都没检查到时不算就绪 */
+      const ready = unknownIncludes.length === 0 && checked.length > 0 && allBroken.length === 0 && missing.length === 0
       return JSON.stringify({
-        /* ok 基于本次 checked 范围；include 有未知技能名、或一项红队技能都没检查到时不算就绪 */
-        ok: unknownIncludes.length === 0 && checked.length > 0 && allBroken.length === 0 && missing.length === 0,
+        ok: ready,
+        /* 未就绪时也给出统一失败形状：unknown include 属于参数问题，其余按环境/执行失败处理 */
+        ...(ready ? {} : { error_kind: unknownIncludes.length > 0 ? 'bad_input' : 'failed', hint: next }),
         /* include 里写了不存在的技能名：明确报出来，避免"查了个空气还 ok=true" */
         include: only.length > 0 ? { requested: only, unknown: unknownIncludes } : undefined,
         all_checked: { total: checked.length, broken: allBroken.length, available: allAvailable.length },
@@ -1165,10 +1263,14 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const { rootId, sessionId } = bindingKeyOf(exec)
+      const { rootId, sessionId } = bindingKeyOf(exec, ctx)
       const owner = rootId ?? sessionId
       if (owner === undefined) {
-        return JSON.stringify({ ok: false, error: '取不到会话 id：无法统计并发（请确认工具调用带着 agent 上下文）。' }, null, 2)
+        return failResult(
+          '取不到会话 id：无法统计并发（请确认工具调用带着 agent 上下文）。',
+          'failed',
+          '并发闸门按根会话计数：确认本次调用带有 session.id 的 exec 上下文后重试。',
+        )
       }
       const live = await liveRunningChildren(ctx, owner)
       const max = maxAgentsNow(ctx)
@@ -1201,6 +1303,8 @@ export function apply(ctx, config = {}) {
           return JSON.stringify(Object.assign(before, {
             ok: false,
             error: '并发已满（最多 ' + before.max + ' 个）：现在不能派新智能体。先等当前的在跑智能体回报，或先 release 掉已经结束的。',
+            error_kind: 'failed',
+            hint: '不要重试硬塞：等现有智能体回报，或 redteam_agent_slot action=release 释放已结束的名额后再派。',
           }), null, 2)
         }
         const key = (typeof args.label === 'string' && args.label.trim() !== '' ? args.label.trim() : 'slot') + '#' + Date.now()
@@ -1218,11 +1322,11 @@ export function apply(ctx, config = {}) {
 
   registerTool(withStructuredErrors(defineTool({
     name: 'redteam_asset_add',
-    description: '把一个资产及其端口/服务/指纹写入资产库（幂等 upsert）。每条发现必须标注 provenance：被动收集填 passive，主动探测填 active，并填写 tool（数据源或工具名）。',
+    description: '把一个资产及其端口/服务/指纹写入资产库（幂等 upsert）。每条发现必须标注 provenance：被动收集填 passive，主动探测填 active，并填写 tool（数据源或工具名）。目标 IP 超出当前靶标授权 scope 时会被拒绝（与 redteam_batch 同口径；scope 为空时不拦截）。',
     parameters: {
       engagement: { type: 'string', description: '靶标 id；省略则用当前会话绑定的靶标' },
       ip: { type: 'string', required: true, description: '资产 IP（IPv4）' },
-      state: { type: 'string', description: 'live | dead | unknown，默认 unknown' },
+      state: { type: 'string', enum: ['live', 'dead', 'unknown'], description: 'live | dead | unknown，默认 unknown' },
       primary_name: { type: 'string', description: '主域名/主机名' },
       provenance: { type: 'string', required: true, enum: ['passive', 'active'], description: '本条发现的来源：被动或主动' },
       tool: { type: 'string', description: '数据源或工具名，例如 crt.sh / nmap / nuclei / curl' },
@@ -1279,7 +1383,17 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
+      /* scope 是授权边界：单条写入与 batch 同口径，out 明确拒绝；unresolved（域名/解析不出）不拒。 */
+      const scopeVerdict = scopeCheck(store, id, args.ip)
+      if (scopeVerdict.status === 'out') {
+        return failResult(
+          'out_of_scope：' + args.ip + ' 不在靶标授权范围（scope：' + scopeVerdict.scope.join(' / ') + '）内，拒绝写入资产。',
+          'bad_input',
+          'scope 是授权边界：先向用户确认并更新靶标 scope（redteam_engagement_open），或改用范围内的目标；scope 为空时不拦截。',
+          { reason: 'out_of_scope', target: args.ip, scope: scopeVerdict.scope },
+        )
+      }
       const asset = {
         ip: args.ip, state: args.state, primary_name: args.primary_name,
         provenance: args.provenance, tool: args.tool,
@@ -1303,7 +1417,7 @@ export function apply(ctx, config = {}) {
 
   registerTool(withStructuredErrors(defineTool({
     name: 'redteam_batch',
-    description: '批量落库，减少逐条调用：kind=assets 批量资产（最多 500，复用 asset_add 的字段与去重）；kind=assess 批量评估（最多 200）；kind=vulns 批量漏洞（最多 200，带 request/response 自动存 HTTP 证据）。超出 scope 的条目会跳过并在 rejected 里说明；被当前角色 profile 裁剪的写操作同样会被拒绝（不能从 batch 绕过）。',
+    description: '批量落库，减少逐条调用：kind=assets 批量资产（最多 500，复用 asset_add 的字段与去重）；kind=assess 批量评估（最多 200）；kind=vulns 批量漏洞（最多 200，**evidence 必填**，带 request/response 自动存 HTTP 证据；某条 HTTP 证据保存失败会在 results[].http_evidence_error 与顶层 warning 里说明）。超出 scope 的条目会跳过并在 rejected 里说明；被当前角色 profile 裁剪的写操作同样会被拒绝（不能从 batch 绕过）。',
     parameters: {
       engagement: { type: 'string' },
       kind: { type: 'string', required: true, enum: ['assets', 'assess', 'vulns'] },
@@ -1315,7 +1429,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const kind = String(args.kind || '')
       const items = Array.isArray(args.items) ? args.items : []
       const limit = kind === 'assets' ? 500 : 200
@@ -1358,20 +1472,39 @@ export function apply(ctx, config = {}) {
         for (const it of items) {
           const check = scopeCheck(store, id, it && it.target)
           if (check.status === 'out') { rejected.push({ target: it && it.target, reason: 'out_of_scope', scope: check.scope }); continue }
+          if (!it || typeof it.evidence !== 'string' || it.evidence.trim() === '') {
+            rejected.push({ target: it && it.target, reason: 'evidence required' })
+            continue
+          }
           try {
             const v = store.addVuln(id, { ...it, engagement: undefined, agent: agentOf(args), found_by_agent: it.found_by_agent || it.agent || 'vuln-scan' })
             let httpEvidenceId = null
+            let httpEvidenceError = null
             const request = typeof it.request === 'string' ? it.request.trim() : ''
-            if (request !== '' && !blockedByProfile('redteam_http_evidence_add')) {
-              try {
-                const ev = store.addHttpEvidence(id, { vuln_id: v.id, asset_id: it.asset_id, label: it.title, method: it.method || 'GET', url: it.target, request, response: it.response, captured_by: agentOf(args) })
-                httpEvidenceId = ev.id
-              } catch { /* 漏洞已落库 */ }
+            if (request !== '') {
+              if (blockedByProfile('redteam_http_evidence_add')) {
+                httpEvidenceError = '当前角色 profile 裁剪了 redteam_http_evidence_add，request 未保存为 HTTP 证据（漏洞本身已落库）。'
+              } else {
+                try {
+                  const ev = store.addHttpEvidence(id, { vuln_id: v.id, asset_id: it.asset_id, label: it.title, method: it.method || 'GET', url: it.target, request, response: it.response, captured_by: agentOf(args) })
+                  httpEvidenceId = ev.id
+                } catch (error) {
+                  /* 漏洞已落库：不能静默吞掉证据失败，把原因带回给调用方。 */
+                  httpEvidenceError = error && error.message ? error.message : String(error)
+                }
+              }
             }
-            results.push({ id: v.id, updated: v.updated === true, http_evidence_id: httpEvidenceId })
+            const row = { id: v.id, updated: v.updated === true, http_evidence_id: httpEvidenceId }
+            if (httpEvidenceError !== null) row.http_evidence_error = httpEvidenceError
+            results.push(row)
           } catch (error) { rejected.push({ item: it, reason: error && error.message ? error.message : String(error) }) }
         }
-        return JSON.stringify({ ok: true, engagement: id, kind, inserted: results.length, rejected: rejected.length, results, rejected }, null, 2)
+        const evidenceFailures = results.filter((r) => r.http_evidence_error !== undefined)
+        const payload = { ok: true, engagement: id, kind, inserted: results.length, rejected: rejected.length, results, rejected }
+        if (evidenceFailures.length > 0) {
+          payload.warning = '有 ' + evidenceFailures.length + ' 条漏洞已落库，但 HTTP 证据未保存成功（见 results[].http_evidence_error）；请重试 redteam_http_evidence_add 或核对 request/response。'
+        }
+        return JSON.stringify(payload, null, 2)
       }
       throw new Error('redteam_batch.kind 只接受 assets / assess / vulns')
     },
@@ -1391,7 +1524,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const result = store.importBundle(id, {
         edges: [{
           src_kind: args.src_kind, src_id: args.src_id,
@@ -1423,7 +1556,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const limit = Math.min(Number(args.limit) || 50, 200)
       const result = store.listAssets(id, {
         cidr: args.cidr, port: args.port, service: args.service,
@@ -1447,9 +1580,15 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const asset = store.getAsset(id, args.id)
-      if (asset === undefined) return JSON.stringify({ ok: false, error: 'asset not found' })
+      if (asset === undefined) {
+        return failResult(
+          'asset not found：资产 id=' + args.id + ' 不存在。',
+          'bad_input',
+          '先用 redteam_asset_query / redteam_web_list 核对资产 id 后重试。',
+        )
+      }
       return JSON.stringify({ ok: true, asset }, null, 2)
     },
   })))
@@ -1460,7 +1599,7 @@ export function apply(ctx, config = {}) {
     parameters: { engagement: { type: 'string' } },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       return JSON.stringify({ ok: true, engagement: id, stats: store.stats(id), segments: store.listSegments(id) }, null, 2)
     },
   })))
@@ -1475,15 +1614,16 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const maxNodes = Math.min(Number(args.maxNodes) || 300, 1000)
       const graph = store.graph(id, { cidr: args.cidr })
       if (graph.nodes.length > maxNodes) {
-        return JSON.stringify({
-          ok: false,
-          error: '图谱节点过多（' + graph.nodes.length + ' > ' + maxNodes + '），请指定 cidr 缩小范围',
-          segments: store.listSegments(id).map((s) => ({ cidr: s.cidr, assets: s.assets })),
-        }, null, 2)
+        return failResult(
+          '图谱节点过多（' + graph.nodes.length + ' > ' + maxNodes + '），请指定 cidr 缩小范围',
+          'bad_input',
+          '传 cidr（例如 10.0.0.0/24）缩小范围后重试；maxNodes 上限 1000。',
+          { segments: store.listSegments(id).map((s) => ({ cidr: s.cidr, assets: s.assets })) },
+        )
       }
       return JSON.stringify({ ok: true, engagement: id, nodes: graph.nodes, edges: graph.edges }, null, 2)
     },
@@ -1491,7 +1631,8 @@ export function apply(ctx, config = {}) {
 
   registerTool(withStructuredErrors(defineTool({
     name: 'redteam_role_prompt',
-    description: '取出某个执行角色（信息收集/资产梳理/漏洞发现/漏洞利用/内网渗透）当前生效的系统提示词。委派子智能体时，把该提示词作为角色约束放进任务描述。',
+    description: '取出某个执行角色（信息收集/资产梳理/漏洞发现/漏洞利用/内网信息收集/内网渗透）当前生效的系统提示词。可读角色为执行角色（'
+      + ROLE_ORDER.join(' / ') + '）；plan 是主会话（指挥），不在可读范围内（redteam_roles 会列出它，但本工具不接受 plan）。委派子智能体时，把该提示词作为角色约束放进任务描述。',
     parameters: {
       engagement: { type: 'string' },
       role: { type: 'string', required: true, /* 角色白名单**从 ROLE_ORDER 派生**：写死 4 个值曾漏掉 assess，
@@ -1501,9 +1642,22 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
+      if (args.role === 'plan') {
+        return failResult(
+          'plan 是主会话角色，没有可下发的执行提示词；redteam_role_prompt 只接受执行角色（' + ROLE_ORDER.join(' / ') + '）。',
+          'bad_input',
+          '主会话人设请在控制台「提示词」面板查看/编辑；派执行智能体时请传执行角色 code（可先用 redteam_roles 看清单）。',
+        )
+      }
       const found = store.listPrompts(id).find((p) => p.role === args.role)
-      if (found === undefined) return JSON.stringify({ ok: false, error: 'unknown role' })
+      if (found === undefined) {
+        return failResult(
+          'unknown role：' + JSON.stringify(args.role) + '。可读角色：' + ROLE_ORDER.join(' / '),
+          'bad_input',
+          '先用 redteam_roles 查看角色清单；plan 是主会话，不在可读范围内。',
+        )
+      }
       return JSON.stringify({
         ok: true, role: found.role, title: found.title,
         updated_at: found.updated_at, prompt: found.content,
@@ -1520,6 +1674,8 @@ export function apply(ctx, config = {}) {
       return JSON.stringify({
         ok: true,
         roles: Object.entries(ROLE_TITLES).map(([role, title]) => ({ role, title })),
+        note: 'plan 是主会话（指挥），只作人设参考、不派出去；redteam_role_prompt 只接受执行角色（'
+          + ROLE_ORDER.join(' / ') + '），不接受 plan。',
       }, null, 2)
     },
   })))
@@ -1540,7 +1696,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const result = store.updateAssetTest(id, { ...args, engagement: undefined })
       return JSON.stringify({ ok: true, engagement: id, ...result }, null, 2)
     },
@@ -1550,7 +1706,7 @@ export function apply(ctx, config = {}) {
 
   registerTool(withStructuredErrors(defineTool({
     name: 'redteam_vuln_add',
-    description: '记录一条漏洞发现（漏洞检测角色）。带 cve 时按 (asset_id, cve, target) 幂等更新。severity：critical|high|medium|low|info；status：candidate（待验证）|confirmed（已验证）|false-positive|exploited|fixed。必须附证据（请求/响应片段、复现命令、证据文件路径）。',
+    description: '记录一条漏洞发现（漏洞检测角色）。带 cve 时按 (asset_id, cve, target) 幂等更新。severity：critical|high|medium|low|info；status：candidate（待验证）|confirmed（已验证）|false-positive|exploited|fixed。**evidence 必填**（请求/响应片段、复现命令、证据文件路径）。target 超出当前靶标授权 scope 时会被拒绝（与 redteam_batch 同口径；scope 为空时不拦截）。',
     parameters: {
       engagement: { type: 'string' },
       agent: AGENT_PARAM,
@@ -1562,7 +1718,7 @@ export function apply(ctx, config = {}) {
       target: { type: 'string', description: '受影响的目标，如 https://host:443/path 或 ip:port' },
       source: { type: 'string', description: '发现方式：nuclei / sqlmap / curl / manual …' },
       confidence: { type: 'number', description: '0–1' },
-      evidence: { type: 'string', description: '证据：请求/响应摘要、命令、证据文件路径' },
+      evidence: { type: 'string', required: true, description: '【必填】证据：请求/响应摘要、命令、证据文件路径；空证据漏洞不入库' },
       found_by_agent: { type: 'string', description: '发现角色，默认 vuln-scan' },
       gained: { type: 'string', description: '【重要】通过这个漏洞拿到了什么权限/成果，写得分口径的短标签，多项用顿号或逗号分隔，例如「服务器权限、内网隧道」「后台管理员账号」「数据库权限」' },
       method: { type: 'string', description: '【可选】HTTP 方法；填 request 时用' },
@@ -1571,9 +1727,24 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
+      /* scope 是授权边界：单条写入与 batch 同口径，out 明确拒绝；unresolved（域名/解析不出）不拒。 */
+      const scopeVerdict = scopeCheck(store, id, args.target)
+      if (scopeVerdict.status === 'out') {
+        return failResult(
+          'out_of_scope：' + args.target + ' 不在靶标授权范围（scope：' + scopeVerdict.scope.join(' / ') + '）内，拒绝写入漏洞。',
+          'bad_input',
+          'scope 是授权边界：先向用户确认并更新靶标 scope（redteam_engagement_open），或改用范围内的目标；scope 为空时不拦截。',
+          { reason: 'out_of_scope', target: args.target, scope: scopeVerdict.scope },
+        )
+      }
+      const evidenceText = typeof args.evidence === 'string' ? args.evidence.trim() : ''
+      if (evidenceText === '') {
+        throw new Error('redteam_vuln_add.evidence required：必须附证据（请求/响应片段、复现命令或证据文件路径）；空证据漏洞不入库。')
+      }
       const result = store.addVuln(id, { ...args, engagement: undefined, agent: agentOf(args), found_by_agent: args.found_by_agent || args.agent || 'vuln-scan' })
       let httpEvidenceId = null
+      let httpEvidenceError = null
       const request = typeof args.request === 'string' ? args.request.trim() : ''
       if (request !== '') {
         try {
@@ -1583,9 +1754,17 @@ export function apply(ctx, config = {}) {
             response: args.response, captured_by: agentOf(args),
           })
           httpEvidenceId = evidence.id
-        } catch { /* 漏洞已落库；证据失败不阻断 */ }
+        } catch (error) {
+          /* 漏洞已落库；证据失败不阻断，但必须把原因带回给调用方，不能静默丢证据。 */
+          httpEvidenceError = error && error.message ? error.message : String(error)
+        }
       }
-      return JSON.stringify({ ok: true, engagement: id, ...result, http_evidence_id: httpEvidenceId, stats: store.vulnStats(id) }, null, 2)
+      const payload = { ok: true, engagement: id, ...result, http_evidence_id: httpEvidenceId, stats: store.vulnStats(id) }
+      if (httpEvidenceError !== null) {
+        payload.http_evidence_error = httpEvidenceError
+        payload.warning = '漏洞已落库，但 HTTP 证据保存失败：' + httpEvidenceError + '；请重试 redteam_http_evidence_add 或检查 request 格式。'
+      }
+      return JSON.stringify(payload, null, 2)
     },
   })))
 
@@ -1604,7 +1783,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const result = store.listVulns(id, { ...args, engagement: undefined, limit: Math.min(Number(args.limit) || 50, 200) })
       return JSON.stringify({ ok: true, engagement: id, total: result.total, items: result.items, stats: store.vulnStats(id) }, null, 2)
     },
@@ -1625,7 +1804,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const result = store.updateVuln(id, args.id, { status: args.status, severity: args.severity, evidence: args.evidence, confidence: args.confidence, gained: args.gained, title: args.title })
       return JSON.stringify({ ok: result.updated, engagement: id, ...result, stats: store.vulnStats(id) }, null, 2)
     },
@@ -1642,7 +1821,7 @@ export function apply(ctx, config = {}) {
       host: { type: 'string', required: true, description: '所属主机（IP 或域名）' },
       username: { type: 'string' },
       secret_type: { type: 'string', description: 'password | hash | key | token | connection-string，默认 password' },
-      secret_value: { type: 'string', description: '【必填】凭据明文：口令 / Hash / 私钥 / Token / 连接串' },
+      secret_value: { type: 'string', required: true, description: '【必填】凭据明文：口令 / Hash / 私钥 / Token / 连接串；面板要直接显示明文供复用' },
       secret_ref: { type: 'string', description: '证据引用路径，例如 runs/cred-vnc-10.0.0.5.txt' },
       privilege: { type: 'string', description: '该凭据的权限级别，如 admin / user / db-read' },
       asset_id: { type: 'number' },
@@ -1653,7 +1832,11 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
+      const secretValue = typeof args.secret_value === 'string' ? args.secret_value.trim() : ''
+      if (secretValue === '') {
+        throw new Error('redteam_credential_add.secret_value required：必须把口令/密钥明文写进 secret_value（面板要直接显示明文供复用）；只给 secret_ref 不够。')
+      }
       const result = store.addCredential(id, { ...args, engagement: undefined, agent: agentOf(args) })
       return JSON.stringify({ ok: true, engagement: id, ...result }, null, 2)
     },
@@ -1684,7 +1867,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const result = store.addShot(id, { ...args, engagement: undefined, agent: agentOf(args), source_roots: sourceRootsOf(ctx, exec) })
       return JSON.stringify({ ok: true, engagement: id, ...result }, null, 2)
     },
@@ -1701,7 +1884,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       return JSON.stringify({ ok: true, engagement: id, ...store.listShots(id, {
         point_code: args.point_code, hit_id: args.hit_id, asset_id: args.asset_id,
       }) }, null, 2)
@@ -1717,7 +1900,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const eng = resolveEngagement(store, exec, args.engagement)
+      const eng = resolveEngagement(store, exec, args.engagement, ctx)
       return JSON.stringify({ ok: true, engagement: eng, ...store.deleteShot(eng, args.id) }, null, 2)
     },
   })))
@@ -1732,7 +1915,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       return JSON.stringify({ ok: true, engagement: id, items: store.listCredentials(id, { host: args.host, username: args.username }) }, null, 2)
     },
   })))
@@ -1753,7 +1936,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const result = store.addAccess(id, { ...args, engagement: undefined })
       let nextActions
       if (args.asset_id !== undefined && args.asset_id !== null) {
@@ -1772,7 +1955,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       return JSON.stringify({ ok: true, engagement: id, items: store.listAccess(id, { host: args.host }) }, null, 2)
     },
   })))
@@ -1789,7 +1972,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const result = store.resetPrompts(id, args.role)
       return JSON.stringify({ ok: true, engagement: id, ...result }, null, 2)
     },
@@ -1803,8 +1986,15 @@ export function apply(ctx, config = {}) {
     parameters: { engagement: { type: 'string' } },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const summary = store.sessionSummary(id)
+      const missingAuthTunnels = summary.tunnels.filter((t) => t.auth_status === 'missing')
+      const baseHint = '隧道 status=active 且 auth_status=ok 时可直接给扫描器用：-socks5 <listen> 或 --proxy socks5://<listen>；webshell status=online 时用对应客户端连接。'
+        + ' 注意 legit=false（entry_kind=self-only，只在自己的 VPS/自建服务器上）**不算跨越靶标边界、不算突破**；legit=null 表示未声明 entry_kind，用 redteam_tunnel_update 补上目标侧那一端。'
+      const authWarning = missingAuthTunnels.length > 0
+        ? ' ⚠️ 存在缺认证的隧道（auth_status=missing，id：' + missingAuthTunnels.map((t) => t.id).join('、')
+          + '）：先补认证（redteam_tunnel_update 配 auth_mode/auth_ref），或改回环监听/置 down，勿直接给扫描器用。'
+        : ''
       return JSON.stringify({
         ok: true, engagement: id, totals: summary.totals,
         webshells: summary.webshells.map((w) => ({
@@ -1817,20 +2007,23 @@ export function apply(ctx, config = {}) {
           auth_mode: t.auth_mode, auth_ref: t.auth_ref, auth_required: t.auth_required, auth_status: t.auth_status,
           status: t.status, asset_ip: t.asset_ip, command: t.command, last_check: t.last_check, note: t.note,
         })),
-        hint: '隧道 status=active 时可直接给扫描器用：-socks5 <listen> 或 --proxy socks5://<listen>；webshell status=online 时用对应客户端连接。'
-          + ' 注意 legit=false（entry_kind=self-only，只在自己的 VPS/自建服务器上）**不算跨越靶标边界、不算突破**；legit=null 表示未声明 entry_kind，用 redteam_tunnel_update 补上目标侧那一端。',
+        hint: baseHint + authWarning,
+        warning: missingAuthTunnels.length > 0
+          ? '存在 ' + missingAuthTunnels.length + ' 条缺认证的隧道（auth_status=missing，id：'
+            + missingAuthTunnels.map((t) => t.id).join('、') + '）：先补认证或改回环/置 down，勿直接给扫描器用。'
+          : undefined,
       }, null, 2)
     },
   })))
 
   registerTool(withStructuredErrors(defineTool({
     name: 'redteam_webshell_add',
-    description: '登记一个已上线的 WebShell。**必须上传冰蝎马（behinder）或哥斯拉马（godzilla）的加密马**——用户在控制台要用对应客户端直连，一句话马/自研马/MemShell 用户连不上，不算可交付的入口。shell_type 只能填 godzilla | behinder；确实只能用其它形式时填 other 并在 note 里写清为什么。同一 url+pass_key 重复登记会合并刷新。登记后所有角色智能体都能复用它，不要重复打点。',
+    description: '登记一个已上线的 WebShell。**必须上传冰蝎马（behinder）或哥斯拉马（godzilla）的加密马**——用户在控制台要用对应客户端直连，一句话马/自研马/MemShell 用户连不上，不算可交付的入口。shell_type 必填：godzilla（哥斯拉）| behinder（冰蝎）| antSword（蚁剑）| custom（其它/自研形式；other 与 custom 等价，都按 custom 入库，请在 note 里写清为什么）。同一 url+pass_key 重复登记会合并刷新。登记后所有角色智能体都能复用它，不要重复打点。',
     parameters: {
       engagement: { type: 'string' },
       agent: AGENT_PARAM,
       url: { type: 'string', required: true, description: 'WebShell 完整 URL' },
-      shell_type: { type: 'string', description: 'godzilla（哥斯拉）| behinder（冰蝎）；其它形式才用 antsword/other 并说明原因' },
+      shell_type: { type: 'string', required: true, enum: WEBSHELL_SHELL_TYPES, description: '必填：godzilla（哥斯拉）| behinder（冰蝎）| antSword（蚁剑）| custom（其它/自研形式）；other 与 custom 等价，都表示其它形式（按 custom 入库），请在 note 写清原因' },
       pass_key: { type: 'string', description: '连接密码 / 密钥（冰蝎马写 pass，哥斯拉写 key）' },
       privilege: { type: 'string', description: '当前权限，例如 www-data / root / iis' },
       secret_ref: { type: 'string', description: '凭据/证据引用，例如 runs/ws-10.0.0.5.txt（不要把明文口令写进库）' },
@@ -1840,9 +2033,10 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
-      const result = store.addWebshell(id, { ...args, engagement: undefined, status: 'online', agent: agentOf(args) })
-      return JSON.stringify({ ok: true, engagement: id, ...result }, null, 2)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
+      const shellType = canonicalShellType(args.shell_type)
+      const result = store.addWebshell(id, { ...args, engagement: undefined, shell_type: shellType, status: 'online', agent: agentOf(args) })
+      return JSON.stringify({ ok: true, engagement: id, shell_type: shellType, ...result }, null, 2)
     },
   })))
 
@@ -1856,7 +2050,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       return JSON.stringify({ ok: true, engagement: id, items: store.listWebshells(id, args) }, null, 2)
     },
   })))
@@ -1874,7 +2068,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const eng = resolveEngagement(store, exec, args.engagement)
+      const eng = resolveEngagement(store, exec, args.engagement, ctx)
       const result = store.updateWebshell(eng, args.id, args)
       return JSON.stringify({ ok: true, engagement: eng, ...result }, null, 2)
     },
@@ -1902,7 +2096,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const result = store.addTunnel(id, { ...args, engagement: undefined, status: 'active', agent: agentOf(args) })
       return JSON.stringify({ ok: true, engagement: id, ...result }, null, 2)
     },
@@ -1917,7 +2111,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       return JSON.stringify({ ok: true, engagement: id, items: store.listTunnels(id, args) }, null, 2)
     },
   })))
@@ -1940,7 +2134,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const eng = resolveEngagement(store, exec, args.engagement)
+      const eng = resolveEngagement(store, exec, args.engagement, ctx)
       const result = store.updateTunnel(eng, args.id, args)
       return JSON.stringify({ ok: true, engagement: eng, ...result }, null, 2)
     },
@@ -1956,7 +2150,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const result = await store.probeSessions(id, { timeoutMs: args.timeoutMs })
       const online = result.webshells.filter((w) => w.status === 'online').length
       const active = result.tunnels.filter((t) => t.status === 'active').length
@@ -1990,7 +2184,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const targets = (Array.isArray(args.targets) ? args.targets : []).filter((x) => typeof x === 'string' && x.trim() !== '').slice(0, 50)
       if (targets.length === 0) throw new Error('redteam_pivot_probe.targets required')
       const probes = []
@@ -2009,15 +2203,16 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const maxNodes = Math.min(Number(args.maxNodes) || 400, 1500)
       const graph = store.attackGraph(id, { cidr: args.cidr })
       if (graph.nodes.length > maxNodes) {
-        return JSON.stringify({
-          ok: false,
-          error: '图谱节点过多（' + graph.nodes.length + ' > ' + maxNodes + '），请指定 cidr 缩小范围',
-          summary: graph.summary,
-        }, null, 2)
+        return failResult(
+          '图谱节点过多（' + graph.nodes.length + ' > ' + maxNodes + '），请指定 cidr 缩小范围',
+          'bad_input',
+          '传 cidr（例如 10.0.0.0/24）缩小范围后重试；maxNodes 上限 1500。',
+          { summary: graph.summary },
+        )
       }
       return JSON.stringify({
         ok: true, engagement: id, summary: graph.summary,
@@ -2039,7 +2234,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const result = store.listWeb(id, { cidr: args.cidr, limit: args.limit })
       return JSON.stringify({
         ok: true, engagement: id, total: result.total,
@@ -2059,7 +2254,7 @@ export function apply(ctx, config = {}) {
     parameters: { engagement: { type: 'string' } },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       return JSON.stringify({ ok: true, engagement: id, items: store.domainIndex(id) }, null, 2)
     },
   })))
@@ -2072,7 +2267,7 @@ export function apply(ctx, config = {}) {
     parameters: { engagement: { type: 'string' } },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const result = store.listScorePoints(id, {})
       /* 按合并版的 8 个类别分组返回：智能体一眼看到"哪些类别还没打、每项上限用了多少" */
       const groups = (result.ruleGroups || []).map((g) => ({
@@ -2089,7 +2284,8 @@ export function apply(ctx, config = {}) {
           /* 合并版的档位说明（一条含多档时，记分要用 points 参数指定本档分值） */
           tier: p.tier, cap: p.cap, cap_used: p.cap_used, dedup_scope: p.dedup_scope,
           scope_label: p.scope_label,
-          enabled: p.enabled, achieved: p.hits.length > 0, hits: p.hits.length,
+          /* achieved 按"是否真的计分"判定：自建账号/被封顶/超上限的命中不计分，不能显示已拿下 */
+          enabled: p.enabled, achieved: Number(p.counted) > 0, has_hits: p.hits.length > 0, hits: p.hits.length,
           counted: p.counted, earned: p.earned,
           /* 该条因计分口径 / 已达上限而不计分的条数（把它当停止信号，别在同一条上刷） */
           capped: p.capped,
@@ -2109,6 +2305,7 @@ export function apply(ctx, config = {}) {
     description: '外部资产单资产深挖覆盖度：op=coverage 查看 surface/web/auth/cve/app 缺什么；op=update 标记进度；op=close 收口（未完成会拒绝）。用于按单个资产派活，避免批量扫描漏细节。',
     parameters: {
       engagement: { type: 'string' },
+      agent: AGENT_PARAM,
       op: { type: 'string', enum: ['coverage', 'update', 'close'], required: true },
       asset_id: { type: 'number', required: true },
       surface: { type: 'string', enum: ['untested', 'partial', 'done', 'blocked', 'not_applicable'] },
@@ -2122,7 +2319,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       if (args.op === 'coverage') return JSON.stringify({ ok: true, engagement: id, coverage: store.getAssetCoverage(id, args.asset_id) }, null, 2)
       if (args.op === 'update') {
         const patch = {}
@@ -2144,7 +2341,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const out = store.assetNextActions(id, { assetId: args.asset_id, limit: args.limit })
       return JSON.stringify({ ok: true, engagement: id, ...out }, null, 2)
     },
@@ -2155,6 +2352,7 @@ export function apply(ctx, config = {}) {
     description: '主机覆盖度与结构化发现：op=coverage 查看这台主机还缺文件/凭据/提权/Web/DB/横向哪些面；op=finding 记录文件/凭据/提权/横向/Web/DB 发现；op=update 手动标记状态；op=close 收口（没收完会拒绝）。',
     parameters: {
       engagement: { type: 'string' },
+      agent: AGENT_PARAM,
       op: { type: 'string', enum: ['coverage', 'finding', 'update', 'close'], required: true },
       asset_id: { type: 'number', required: true },
       kind: { type: 'string', enum: ['file', 'credential', 'privesc', 'lateral', 'web', 'db', 'config', 'share'], description: 'op=finding 必填' },
@@ -2173,7 +2371,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       if (args.op === 'coverage') return JSON.stringify({ ok: true, engagement: id, coverage: store.getHostCoverage(id, args.asset_id) }, null, 2)
       if (args.op === 'finding') {
         const out = store.addHostFinding(id, { ...args, created_by: agentOf(args) })
@@ -2202,7 +2400,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const out = store.hostNextActions(id, { assetId: args.asset_id, limit: args.limit })
       return JSON.stringify({ ok: true, engagement: id, ...out }, null, 2)
     },
@@ -2218,6 +2416,7 @@ export function apply(ctx, config = {}) {
       + '**边界**：boundary-* 必须传 `boundary` 对象（entry_zone/target_zone/isolation/target_asset；supply 加 scope_confirmed=true）；同区/不全拒绝。',
     parameters: {
       engagement: { type: 'string' },
+      agent: AGENT_PARAM,
       code: { type: 'string', description: '得分点 code（或 point_id / point_name 任选其一）；先用 redteam_score_list 核对实际 code' },
       point_id: { type: 'number' },
       point_name: { type: 'string' },
@@ -2253,7 +2452,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       /* 先按与 store.addScoreHit 完全一致的优先级解析出得分点，再用它的 code 做门槛校验；
          落库时固定传解析后的 point_id，保证“校验的那条 = 落库的那条”。 */
       const point = resolveScorePoint(store, id, args)
@@ -2297,11 +2496,11 @@ export function apply(ctx, config = {}) {
 
   registerTool(withStructuredErrors(defineTool({
     name: 'redteam_score_point_save',
-    description: '新增或修改得分点（分值/名称/分类/说明/启用）。用户也会在界面上编辑；智能体只在必要时用（例如发现规则里还有未被记录的得分项）。带 id 为修改，不带 id 为新增。',
+    description: '新增或修改得分点（分值/名称/分类/说明/启用）。用户也会在界面上编辑；智能体只在必要时用（例如发现规则里还有未被记录的得分项）。带 id 为修改，不带 id 为新增。**内置得分点只改启用状态时只传 id + enabled 即可（无需回传 name）；新增或修改自建得分点仍必须给 name。**',
     parameters: {
       engagement: { type: 'string' },
       id: { type: 'number', description: '已有得分点 id（修改时传）' },
-      name: { type: 'string', required: true },
+      name: { type: 'string', description: '得分点名称：新增或修改自建得分点必填；内置得分点只改启用状态时可省略（只传 id + enabled）' },
       code: { type: 'string', description: '短代码（新增时建议给，便于记录得分）' },
       category: { type: 'string', description: '分类，如 账号权限 / 服务器权限 / 数据库 / 网络突破 / 数据 / 核心业务系统' },
       points: { type: 'number', description: '分值' },
@@ -2310,7 +2509,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const result = store.saveScorePoint(id, { ...args, engagement: undefined })
       return JSON.stringify({ ok: true, engagement: id, ...result }, null, 2)
     },
@@ -2330,7 +2529,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const result = store.assessAsset(id, { ...args, engagement: undefined })
       return JSON.stringify({ ok: true, engagement: id, ...result }, null, 2)
     },
@@ -2356,7 +2555,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const result = store.addHttpEvidence(id, { ...args, engagement: undefined })
       return JSON.stringify({ ok: true, engagement: id, ...result }, null, 2)
     },
@@ -2367,6 +2566,7 @@ export function apply(ctx, config = {}) {
     description: 'P1 敏感数据的结构化证明：op=add 记录字段/条数/样本/来源（row_count>=10000 标 meets_threshold）；op=list 查询。比自由文本 evidence 更可核对，报告/复核用它。',
     parameters: {
       engagement: { type: 'string' },
+      agent: AGENT_PARAM,
       op: { type: 'string', enum: ['add', 'list'], required: true },
       target: { type: 'string', description: '数据所在目标（IP/URL/系统名）' },
       source: { type: 'string', description: 'api / db / file / backup' },
@@ -2384,7 +2584,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       if (args.op === 'list') return JSON.stringify({ ok: true, engagement: id, ...store.listDataProofs(id, args) }, null, 2)
       return JSON.stringify({ ok: true, engagement: id, proof: store.addDataProof(id, { ...args, created_by: agentOf(args) }) }, null, 2)
     },
@@ -2395,6 +2595,7 @@ export function apply(ctx, config = {}) {
     description: '清理台账：op=add 记录上传的马/临时账号/隧道/文件/计划任务；op=list 查未清理项；op=update 标记 done。交付前用它确认没有遗留入口。',
     parameters: {
       engagement: { type: 'string' },
+      agent: AGENT_PARAM,
       op: { type: 'string', enum: ['add', 'list', 'update'], required: true },
       id: { type: 'number', description: 'op=update 的台账 id' },
       kind: { type: 'string', description: 'webshell / account / tunnel / file / task / other' },
@@ -2406,7 +2607,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       if (args.op === 'list') return JSON.stringify({ ok: true, engagement: id, ...store.listCleanup(id, args) }, null, 2)
       if (args.op === 'update') return JSON.stringify({ ok: true, engagement: id, item: store.updateCleanup(id, args) }, null, 2)
       return JSON.stringify({ ok: true, engagement: id, item: store.addCleanup(id, { ...args, created_by: agentOf(args) }) }, null, 2)
@@ -2431,7 +2632,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const result = store.addAttackFile(id, { ...args, engagement: undefined, source_roots: sourceRootsOf(ctx, exec) })
       return JSON.stringify({ ok: true, engagement: id, ...result }, null, 2)
     },
@@ -2446,7 +2647,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       if (args.target) return JSON.stringify({ ok: true, engagement: id, items: store.listAttackFiles(id, { target: args.target }) }, null, 2)
       return JSON.stringify({ ok: true, engagement: id, folders: store.attackFileTree(id) }, null, 2)
     },
@@ -2461,7 +2662,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const result = store.reportTargets(id, {})
       const picked = args.target ? result.targets.filter((t) => t.key === args.target || t.label === args.target) : result.targets
       return JSON.stringify({
@@ -2477,7 +2678,7 @@ export function apply(ctx, config = {}) {
     parameters: { engagement: { type: 'string' } },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const chain = store.scoreChain(id)
       return JSON.stringify({
         ok: true, engagement: id,
@@ -2510,7 +2711,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const r = store.scoreReport(id, { limit: args.limit })
       if (args.markdown === false) {
         return JSON.stringify({ ok: true, engagement: id, summary: r.summary,
@@ -2527,7 +2728,7 @@ export function apply(ctx, config = {}) {
     parameters: { engagement: { type: 'string' } },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const result = store.report(id)
       return JSON.stringify({ ok: true, engagement: id, generated_at: result.generated_at, stats: result.stats, markdown: result.markdown }, null, 2)
     },
@@ -2604,7 +2805,13 @@ export function apply(ctx, config = {}) {
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args) {
       const row = store.getPoc(args.id !== undefined ? args.id : args.code)
-      if (row === undefined) return JSON.stringify({ ok: false, error: '知识库没有这一条（先用 redteam_poc_search 检索）' }, null, 2)
+      if (row === undefined) {
+        return failResult(
+          '知识库没有这一条（先用 redteam_poc_search 检索）',
+          'bad_input',
+          '先用 redteam_poc_search（按 q / cve / component）或 redteam_poc_list 核对 id / code 后重试。',
+        )
+      }
       return JSON.stringify({ ok: true, ...row }, null, 2)
     },
   })))
@@ -2644,7 +2851,7 @@ export function apply(ctx, config = {}) {
       /* 源文件只允许来自 pocs/、当前会话工作目录、或本会话已绑定靶标目录 */
       const roots = sourceRootsOf(ctx, exec)
       try {
-        const { rootId, sessionId, chain } = bindingKeyOf(exec)
+        const { rootId, sessionId, chain } = bindingKeyOf(exec, ctx)
         let boundId
         for (const key of [rootId, sessionId, ...(chain || [])]) {
           if (key === undefined || key === null) continue
@@ -2740,7 +2947,7 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
-      const id = resolveEngagement(store, exec, args.engagement)
+      const id = resolveEngagement(store, exec, args.engagement, ctx)
       const data = store.discoveryTimeline(id, { limit: args.limit })
       return JSON.stringify({
         ok: true, engagement: id,

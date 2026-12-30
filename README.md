@@ -27,8 +27,8 @@ DSH RedTeam 模式运行在 DeepSeek Harness（DSH）里，用来组织红队测
 - **隧道认证**：对外隧道必须配置认证；frp 用 token，chisel/suo5 用用户名密码，
   凭据先落库再登记；只有本机回环监听可以不带认证。
 - **得分与报告**：按内置得分规则记录命中、权限和证据，报告给出资产证明、
-  得分汇总、凭据汇总和可复现步骤。
-- **控制台**：右侧栏提供态势、资产、成果、报告、资源五个分区，共 9 个页面；
+  得分汇总（表内列凭据）和可复现步骤。
+- **控制台**：右侧栏提供态势、资产、成果、报告、资源五个分区，共 10 个页面；
   面板跟随当前会话绑定的靶标，多会话并行时不会看串。
 - **知识与技能**：随包提供 41 个技能，覆盖信息收集、单资产深挖、漏洞验证、
   内网、隧道和报告；技能缺工具或环境变量时会直接说明，不提供自动安装。
@@ -39,10 +39,10 @@ DSH RedTeam 模式运行在 DeepSeek Harness（DSH）里，用来组织红队测
 
 ```sh
 dsh plugin --profile web add \
-  https://github.com/Jueze-2019/dsh-redteam-mode/releases/download/v0.16.5/dsh-redteam-mode-0.16.5.tgz
+  https://github.com/Jueze-2019/dsh-redteam-mode/releases/download/v0.16.6/dsh-redteam-mode-0.16.6.tgz
 ```
 
-安装后重启一次 `dsh web`，在助手栏选择“红队模式”。7 个执行角色预设（`redteam-worker*`）
+安装后重启一次 `dsh web`，在助手栏选择“红队模式”。7 个 worker 预设（通用 `redteam-worker` + 6 个角色变体 `redteam-worker-*`）
 仍注册供主会话通过 `agent_preset` 调用，但不再显示在模式选择器里；红队相关的模式入口只保留
 「红队模式」一个（DSH 自带的 standard / chat / ptc / minimal / cordis 照常显示）。
 

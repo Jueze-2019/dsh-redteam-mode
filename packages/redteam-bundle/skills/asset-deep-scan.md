@@ -55,7 +55,7 @@ redteam_asset op=update asset_id=<id> surface=done
 
 - 按组件/版本查 `redteam_poc_search`，优先 P0 RCE/上传/反序列化；
 - 用最小验证确认，不直接上破坏性 payload；
-- 命中写 `redteam_vuln_add`（status=candidate/confirmed，带 request/response）；
+- 命中写 `redteam_vuln_add`（status=candidate/confirmed，`evidence` 必填，带 request/response）；
 - 不确认的写“未验证假设”，不要写成 confirmed。
 
 完成后 `cve=done`。

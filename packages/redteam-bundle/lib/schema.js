@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
-import { isIpv6 } from './ip-utils.js'
+import { isIpv6, nowIso } from './ip-utils.js'
 
 /**
  * 事实库 schema 与增量迁移（零依赖）。
@@ -547,6 +547,13 @@ export const LEGACY_STAGE_MAP = {
   access: 'internal', pivot: 'boundary', data: 'internal', other: 'recon',
 }
 
+/** 表是否存在（传 `migrate(oldDb)` 的调用方可能只建了部分表，缺表时跳过而不是误报迁移失败）。 */
+function tableExists(db, table) {
+  try {
+    return db.prepare("SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name = ?").get(table) !== undefined
+  } catch { return false }
+}
+
 export function migrate(db) {
   const has = (table, column) => {
     try {
@@ -560,8 +567,18 @@ export function migrate(db) {
   }
   const ensure = (table, column, ddl) => {
     if (has(table, column)) return false
-    try { db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`) } catch { /* 并发迁移时忽略 */ }
-    return true
+    if (!tableExists(db, table)) return false
+    try {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`)
+      return true
+    } catch (error) {
+      /* 并发迁移：另一个进程/连接刚补上这一列 → 视为已存在（不重复回填）。 */
+      if (has(table, column)) return false
+      /* 其余失败（只读库、磁盘满、表结构损坏…）不能吞：否则后续 SQL 才报
+         "no such column"，故障点漂到很久以后。 */
+      throw new Error('迁移失败：' + table + '.' + column + ' 补列失败：'
+        + (error && error.message ? error.message : String(error)))
+    }
   }
   ensure('vuln', 'target', 'TEXT')
   ensure('vuln', 'found_by_agent', 'TEXT')
@@ -651,6 +668,24 @@ export function migrate(db) {
   /* 阶段归属：得分命中可显式覆盖（默认自动推导）；攻击步骤记录所属阶段 */
   ensure('tunnel', 'auth_mode', "TEXT DEFAULT 'none'")
   ensure('tunnel', 'auth_ref', 'TEXT')
+  /* 旧库数据迁移：新认证规则上线前登记的对外隧道可能仍是 active 且无认证。
+     只补列不处理数据会让它继续以 active 出现在会话总览/探测里，而 updateTunnel
+     又会拒绝任何保持 active 的更新（老隧道连备注都改不了）。这里统一降级为
+     unknown 并把原因写进 note；补认证后再显式置 active。 */
+  try {
+    if (tableExists(db, 'tunnel')) {
+      const rows = db.prepare("SELECT id, kind, listen, auth_mode, auth_ref, note FROM tunnel WHERE status = 'active'").all()
+      const upd = db.prepare('UPDATE tunnel SET status = ?, note = ?, updated_at = ? WHERE id = ?')
+      for (const row of rows) {
+        const req = tunnelAuthRequirement(row.kind, row.listen)
+        if (!req.required || tunnelAuthStatus(row) === 'ok') continue
+        const oldNote = row.note === null || row.note === undefined ? '' : String(row.note).trim()
+        const reason = '迁移：旧库对外隧道缺少认证，已从 active 降级为 unknown；'
+          + '补认证（auth_mode=' + req.mode + '）后再置 active。'
+        upd.run('unknown', oldNote === '' ? reason : oldNote + '\n' + reason, nowIso(), row.id)
+      }
+    }
+  } catch { /* 老库没有 tunnel 表或列结构异常：不阻断其它迁移 */ }
   ensure('score_hit', 'stage_code', 'TEXT')
   /* 自建账号标记：自己注册/自己创建的账号不算得分权限，只作过程记录（老数据默认 0） */
   try {
@@ -743,6 +778,12 @@ export function migrate(db) {
   try {
     db.exec("UPDATE asset SET discovered_at = COALESCE(first_seen, last_seen) WHERE discovered_at IS NULL OR discovered_at = ''")
   } catch { /* 忽略 */ }
+  /* service 按端口唯一：重复采集/重复导入不再堆积多行（历史重复保留最后写入的一条）。
+     唯一索引同时兜住导入之外的直接写库路径。 */
+  try {
+    db.exec('DELETE FROM service WHERE id NOT IN (SELECT MAX(id) FROM service GROUP BY port_id)')
+    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS ux_service_port ON service(port_id)')
+  } catch { /* 表不存在（如只传了部分表的旧库）时忽略 */ }
 }
 
 /* ------------------------------------------------------------------ 知识库迁移 */
@@ -755,11 +796,22 @@ export function migrateKnowledge(db) {
   const has = (column) => {
     try {
       return db.prepare('PRAGMA table_info(poc)').all().some((row) => row.name === column)
-    } catch { return true }
+    } catch {
+      /* 与 migrate 的约定一致：读不到表结构 = "没有这一列"，让 ensure 去尝试 ALTER。
+         返回 true 会让补列被静默跳过，后面按新列写的 SQL 才报错。 */
+      return false
+    }
   }
   const ensure = (column, ddl) => {
     if (has(column)) return
-    try { db.exec(`ALTER TABLE poc ADD COLUMN ${column} ${ddl}`) } catch { /* 并发迁移时忽略 */ }
+    if (!tableExists(db, 'poc')) return
+    try {
+      db.exec(`ALTER TABLE poc ADD COLUMN ${column} ${ddl}`)
+    } catch (error) {
+      if (has(column)) return
+      throw new Error('迁移失败：poc.' + column + ' 补列失败：'
+        + (error && error.message ? error.message : String(error)))
+    }
   }
   ensure('category', 'TEXT')
   ensure('engagement_id', 'TEXT')

@@ -155,43 +155,83 @@ export function installPreset(options = {}) {
 }
 
 /**
+ * 随包注册的 7 个内部执行角色预设 id（通用 redteam-worker + 6 个角色变体）。
+ * 隐藏时按这份精确集合匹配，不再用 `startsWith('redteam-worker')` 前缀 ——
+ * 避免误伤用户自建的、恰好以 redteam-worker 开头的预设。
+ */
+export const INTERNAL_WORKER_PRESET_IDS = Object.freeze([
+  'redteam-worker',
+  'redteam-worker-recon',
+  'redteam-worker-assess',
+  'redteam-worker-vuln-scan',
+  'redteam-worker-exploit',
+  'redteam-worker-internal-recon',
+  'redteam-worker-internal',
+])
+const INTERNAL_WORKER_ID_SET = new Set(INTERNAL_WORKER_PRESET_IDS)
+
+/** proto → { original, wrapper, refs }：多个 scope 重叠 apply 时共享同一份过滤包装。 */
+const hiddenWorkerStates = new WeakMap()
+
+/**
  * 把内部执行角色预设从 `agentPresets/list` 远程名册里隐藏，但保留它们的注册。
  *
  * 红队主会话的 `tool-subagent` 仍按 id 选择 `redteam-worker*`；
  * 浏览器里的模式选择器与「设置 → Agent 预设」只读取 `agentPresets/list`，
  * 所以过滤远程导出即可做到“模式列表只留红队模式”，不需要也不应该删除
  * worker 预设本身。DSH 0.4 没有原生的隐藏标记，这里包装一次
- * `remoteExportList`：只过滤 `redteam-worker*`，其它内置预设原样保留。
+ * `remoteExportList`：只过滤已知 7 个 worker id，其它内置/用户预设原样保留。
+ *
+ * 已知限制（插件层无法解决，详见 README「已知限制」）：
+ *   · 只影响 `agentPresets/list`；`agentPresets/read`、`pluginInventory/list`、
+ *     `agentPresets/select` 仍可按 id 访问 worker 预设（UI 约定不是权限边界）；
+ *   · 被隐藏行的 `broken` / `isDefault` 诊断不会出现在名册里；
+ *   · worker 子会话的标签在名册缺失时会退化为原始 id，需 DSH 侧回退 label。
+ *
+ * 重叠 apply：多个 scope 共享同一个 wrapper（refs 计数），最后一个 scope 释放时
+ * 才恢复原方法；避免旧实现里“第一个 scope 释放就把过滤恢复、另一个 scope 失效”
+ * 的问题。
  *
  * @param ctx - 插件上下文。
  */
-function hideInternalWorkerPresets(ctx) {
-  const HIDDEN_PREFIX = 'redteam-worker'
+export function hideInternalWorkerPresets(ctx) {
   try {
     ctx.inject(['agentPresets'], (scope) => {
       const service = scope.get('agentPresets')
       if (service === undefined || service === null || typeof service.remoteExportList !== 'function') return
       const proto = Object.getPrototypeOf(service)
       if (proto === null || typeof proto.remoteExportList !== 'function') return
-      const original = proto.remoteExportList
-      if (original.__redteamHiddenWorkerFilter === true) return
-      const filtered = async function (...args) {
-        const result = await original.apply(this, args)
-        if (result === null || typeof result !== 'object' || !Array.isArray(result.presets)) return result
-        return {
-          ...result,
-          presets: result.presets.filter((entry) => {
-            const id = entry && entry.id
-            return !(typeof id === 'string' && id.startsWith(HIDDEN_PREFIX))
-          }),
+      let state = hiddenWorkerStates.get(proto)
+      if (state === undefined || proto.remoteExportList !== state.wrapper) {
+        /* 首次包装，或外部已替换/恢复过实现：以当前实现为 original 重新包装 */
+        const original = proto.remoteExportList
+        const wrapper = async function (...args) {
+          const result = await original.apply(this, args)
+          if (result === null || typeof result !== 'object' || !Array.isArray(result.presets)) return result
+          return {
+            ...result,
+            presets: result.presets.filter((entry) => {
+              const id = entry && entry.id
+              return !(typeof id === 'string' && INTERNAL_WORKER_ID_SET.has(id))
+            }),
+          }
         }
+        wrapper.__redteamHiddenWorkerFilter = true
+        state = { original, wrapper, refs: 0 }
+        hiddenWorkerStates.set(proto, state)
+        proto.remoteExportList = wrapper
+        ctx.logger?.info?.('redteam-mode: 已在模式列表中隐藏 7 个 redteam-worker* 内部角色预设（精确匹配）')
       }
-      filtered.__redteamHiddenWorkerFilter = true
-      proto.remoteExportList = filtered
+      state.refs += 1
+      let released = false
       scope.effect(() => () => {
-        if (proto.remoteExportList === filtered) proto.remoteExportList = original
+        if (released) return
+        released = true
+        state.refs = Math.max(0, state.refs - 1)
+        if (state.refs > 0) return
+        if (proto.remoteExportList === state.wrapper) proto.remoteExportList = state.original
+        if (hiddenWorkerStates.get(proto) === state) hiddenWorkerStates.delete(proto)
       }, 'redteam-mode: hide internal worker presets')
-      ctx.logger?.info?.('redteam-mode: 已在模式列表中隐藏 redteam-worker* 内部角色预设')
     })
   } catch (error) {
     /* 隐藏失败不该拖垮红队模式；最坏情况只是 worker 预设仍出现在模式列表里 */

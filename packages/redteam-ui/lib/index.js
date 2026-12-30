@@ -14,7 +14,7 @@
  */
 import { fileURLToPath } from 'node:url'
 import { resolve, join } from 'node:path'
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync, mkdirSync, appendFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { dispatch, dispatchAsync } from '../../redteam-store/lib/core.js'
 /* 技能可用性判定与 redteam_preflight 共用同一份实现（环境变量 / 本机路径 / 占位符） */
@@ -318,16 +318,20 @@ function versionLess(a, b) {
  * @param args - 参数数组（process.argv.slice(1)）。
  * @param logPath - 日志文件路径（追加写）。
  * @param cwd - 新进程的工作目录。
+ * @param execArgv - 启动当前进程的 node 参数（如 `--max-old-space-size`）；随 argv 一起传给新进程。
  * @returns 脚本正文。
  */
-function restartScript(pid, port, command, args, logPath, cwd) {
+export function restartScript(pid, port, command, args, logPath, cwd, execArgv) {
   const payload = {
     oldPid: Number(pid),
     port: Number(port) || 0,
     command: String(command),
-    args: args.map((a) => String(a)),
+    args: (Array.isArray(args) ? args : []).map((a) => String(a)),
+    execArgv: (Array.isArray(execArgv) ? execArgv : []).map((a) => String(a)),
     log: String(logPath),
     cwd: String(cwd),
+    /* 新进程拉起后观察多久再判定"启动成功"：足够抓到版本损坏/端口冲突/加载失败这类立即退出。 */
+    observeMs: 2000,
   }
   return [
     '#!/usr/bin/env node',
@@ -335,7 +339,7 @@ function restartScript(pid, port, command, args, logPath, cwd) {
     '   参数以数组形式传给 spawn —— shell 不参与，因此不存在引号转义与命令注入问题。 */',
     "'use strict'",
     'const { spawn } = require("node:child_process")',
-    'const { appendFileSync, mkdirSync } = require("node:fs")',
+    'const { appendFileSync, mkdirSync, openSync, closeSync } = require("node:fs")',
     'const { connect } = require("node:net")',
     'const { dirname } = require("node:path")',
     'const CFG = ' + JSON.stringify(payload, null, 2),
@@ -364,29 +368,69 @@ function restartScript(pid, port, command, args, logPath, cwd) {
     '',
     'async function main() {',
     '  log("等待旧进程 pid=" + CFG.oldPid + " 退出…")',
+    '  let oldAlive = true',
     '  for (let i = 0; i < 60; i += 1) {',
-    '    if (!alive(CFG.oldPid)) break',
+    '    if (!alive(CFG.oldPid)) { oldAlive = false; break }',
     '    await sleep(1000)',
     '  }',
+    '  if (oldAlive) log("警告：旧进程 pid=" + CFG.oldPid + " 60 秒内仍未退出，继续尝试启动新进程（可能出现端口冲突）")',
+    '  let portStillBusy = false',
     '  for (let i = 0; i < 30; i += 1) {',
-    '    if (!(await portBusy(CFG.port))) break',
+    '    if (!(await portBusy(CFG.port))) { portStillBusy = false; break }',
+    '    portStillBusy = true',
     '    await sleep(1000)',
     '  }',
-    '  log("启动：" + CFG.command + " " + CFG.args.join(" "))',
-    '  const child = spawn(CFG.command, CFG.args, {',
-    '    cwd: CFG.cwd,',
-    '    detached: true,',
-    '    stdio: ["ignore", "ignore", "ignore"],',
-    '    env: process.env,',
+    '  if (portStillBusy) log("警告：端口 " + CFG.port + " 30 秒后仍被占用，新进程可能因端口冲突启动失败")',
+    '  const spawnArgs = (CFG.execArgv || []).concat(CFG.args || [])',
+    '  log("启动：" + CFG.command + " " + spawnArgs.join(" "))',
+    '  /* 新进程的 stdout/stderr 追加进同一份 update.log：启动失败时才有诊断可看。 */',
+    '  let outFd = null',
+    '  try { mkdirSync(dirname(CFG.log), { recursive: true }); outFd = openSync(CFG.log, "a") } catch (e) { outFd = null }',
+    '  const stdio = outFd === null ? ["ignore", "ignore", "ignore"] : ["ignore", outFd, outFd]',
+    '  let child = null',
+    '  try {',
+    '    child = spawn(CFG.command, spawnArgs, { cwd: CFG.cwd, detached: true, stdio: stdio, env: process.env })',
+    '  } catch (error) {',
+    '    if (outFd !== null) { try { closeSync(outFd) } catch (e) {} }',
+    '    log("拉起新进程失败：" + (error && error.message ? error.message : String(error)))',
+    '    process.exitCode = 1',
+    '    return',
+    '  }',
+    '  if (outFd !== null) { try { closeSync(outFd) } catch (e) {} }',
+    '  if (!child) { log("拉起新进程失败：spawn 没有返回进程对象"); process.exitCode = 1; return }',
+    '  let outcome = null',
+    '  child.on("error", (error) => {',
+    '    if (outcome !== null) return',
+    '    outcome = { type: "error" }',
+    '    log("拉起新进程失败：" + (error && error.message ? error.message : String(error)))',
+    '    process.exitCode = 1',
     '  })',
-    '  child.unref()',
-    '  log("已拉起新进程 pid=" + child.pid)',
+    '  child.on("exit", (code, signal) => {',
+    '    if (outcome !== null) return',
+    '    outcome = { type: "exit", code: code, signal: signal }',
+    '    if (code === 0) { log("新进程已退出（code=0）"); return }',
+    '    log("新进程启动后立即退出：code=" + code + (signal ? " signal=" + signal : "") + "；请查看本日志上方的新进程输出定位原因；旧进程已退出，可手动重新启动 dsh web。")',
+    '    process.exitCode = 1',
+    '  })',
+    '  const observeMs = Number(CFG.observeMs) || 2000',
+    '  if (child.pid === undefined) log("已请求拉起新进程，等待启动结果…")',
+    '  else log("已拉起新进程 pid=" + child.pid + "，观察 " + Math.round(observeMs / 1000) + " 秒启动结果…")',
+    '  await sleep(observeMs)',
+    '  if (outcome === null) {',
+    '    if (child.pid === undefined) { log("拉起新进程失败：未拿到 pid（命令无法执行）"); process.exitCode = 1; return }',
+    '    log("新进程运行 " + Math.round(observeMs / 1000) + " 秒后仍在运行，视为启动成功")',
+    '    try { child.unref() } catch (e) {}',
+    '  }',
     '}',
     '',
-    'main().catch((error) => { log("重启失败：" + (error && error.message ? error.message : String(error))) })',
+    'main().catch((error) => { log("重启失败：" + (error && error.message ? error.message : String(error))); process.exitCode = 1 })',
     '',
   ].join('\n')
 }
+
+/** 重启脚本文件名：必须是 `.cjs` —— 内容是 Node CommonJS，落盘成 `.sh` 在带 `"type":"module"`
+    的目录附近会被 Node 当成未知扩展名直接拒绝执行（实测 `ERR_UNKNOWN_FILE_EXTENSION`）。 */
+export const RESTART_SCRIPT_NAME = 'restart-dsh-web.cjs'
 
 /** 应用更新：装新版本 + 生成重启脚本 + 让当前进程退出。 */
 async function applyUpdate(ctx, dir, name, targetVersion) {
@@ -424,6 +468,8 @@ async function applyUpdate(ctx, dir, name, targetVersion) {
   const argv = process.argv.slice()
   const command = argv[0]
   const rest = argv.slice(1)
+  /* node 参数（--max-old-space-size 等）不在 argv 里而在 execArgv：不带上就会丢。 */
+  const execArgv = Array.isArray(process.execArgv) ? process.execArgv.filter((x) => typeof x === 'string') : []
   const port = (() => {
     try { return String(ctx.webServer.port) } catch { return '3080' }
   })()
@@ -432,12 +478,44 @@ async function applyUpdate(ctx, dir, name, targetVersion) {
   })()
   mkdirSync(root, { recursive: true })
   const logPath = join(root, 'update.log')
-  const scriptPath = join(root, 'restart-dsh-web.sh')
-  writeFileSync(scriptPath, restartScript(process.pid, port, command, rest, logPath, process.cwd()), { encoding: 'utf8', mode: 0o755 })
-  const child = spawn(process.execPath, [scriptPath], { detached: true, stdio: 'ignore' })
-  child.unref()
+  const scriptPath = join(root, RESTART_SCRIPT_NAME)
+  const logUpdate = (msg) => {
+    try { appendFileSync(logPath, '[' + new Date().toISOString() + '] ' + msg + '\n') } catch { /* 日志写不进去不影响安装结果 */ }
+  }
+  writeFileSync(scriptPath, restartScript(process.pid, port, command, rest, logPath, process.cwd(), execArgv), { encoding: 'utf8', mode: 0o755 })
+  /* 启动重启脚本本身也必须可观测：没有 error/exit 监听时，spawn 失败只会在事件循环里
+     变成未处理的 'error' 事件，旧进程却已经退出 —— 服务停摆且日志里没有任何线索。 */
+  let restartChild = null
+  let scriptFailed = false
+  try {
+    restartChild = spawn(process.execPath, [scriptPath], { detached: true, stdio: 'ignore', env: process.env })
+  } catch (error) {
+    scriptFailed = true
+    logUpdate('启动重启脚本失败：' + (error && error.message ? error.message : String(error)))
+  }
+  if (restartChild !== null) {
+    restartChild.on('error', (error) => {
+      scriptFailed = true
+      logUpdate('无法启动重启脚本：' + (error && error.message ? error.message : String(error)))
+    })
+    restartChild.on('exit', (code, signal) => {
+      if (code !== 0 && code !== null) {
+        scriptFailed = true
+        logUpdate('重启脚本异常退出：code=' + code + (signal ? ' signal=' + signal : '') + '，请查看日志上方内容')
+      }
+    })
+    restartChild.unref()
+  }
+  if (scriptFailed) {
+    return {
+      ok: false,
+      installed: release.latest,
+      source: 'github', asset: spec, release_url: release.release_url, packageManager: pm, bundleRegistered: bundleState,
+      error: '新版本已安装，但重启脚本未能启动（详见 ' + logPath + '）：请手动重启 dsh web 后刷新页面。',
+    }
+  }
   /* 给浏览器留出收到响应的窗口，然后退出 —— 新进程由脚本按原命令行拉起 */
-  setTimeout(() => { process.exit(0) }, 1200).unref()
+  setTimeout(() => { if (!scriptFailed) process.exit(0) }, 1200).unref()
   return {
     ok: true, installed: release.latest, source: 'github', asset: spec, release_url: release.release_url,
     packageManager: pm, bundleRegistered: bundleState,
@@ -461,6 +539,23 @@ function ensureProfileBundle(dir, name) {
     writeFileSync(path, JSON.stringify(pkg, null, 2) + '\n', 'utf8')
     return 'added'
   } catch { return 'failed' }
+}
+
+/**
+ * 把 `ensureProfileBundle` 的结果翻成用户能看懂的一句话。
+ * `'failed'` 不能只在响应里带一个字段了事：重启后插件可能根本不加载，必须在 note 与界面里明示。
+ * @param state - `'present' | 'added' | 'failed'`。
+ * @param name - 包名。
+ * @returns 说明文本（`'present'` 时为空串）。
+ */
+export function bundleRegistrationNote(state, name) {
+  const pkgName = String(name || 'dsh-redteam-mode')
+  if (state === 'failed') {
+    return '⚠️ 未能把 ' + pkgName + ' 登记进 profile 的 dsh.profile.bundles（profile/package.json 读不到或写不了）：'
+      + '重启后插件可能不会自动加载，请手动检查 profile 配置。'
+  }
+  if (state === 'added') return '已把 ' + pkgName + ' 登记进 profile 的 dsh.profile.bundles（重启后会自动加载）。'
+  return ''
 }
 
 
@@ -676,6 +771,9 @@ async function readSkillOp(ctx, request, scope) {
         availability: avail ? avail.status : 'unknown',
         problems: avail ? avail.problems : ['未检查'],
         needs_user: avail ? avail.needs_user : [],
+        /* 逐技能的不可用原因 + 修复方法：详情页直接展示 issues[].detail / fix。
+           以前只在 availability.broken[] 里给，点开某个技能时拿不到 fix。 */
+        issues: avail && Array.isArray(avail.issues) ? avail.issues : [],
       }
     })
     const availSummary = summarizeSkills(Array.from(availability.byName.values()))
@@ -720,54 +818,93 @@ async function readSkillOp(ctx, request, scope) {
 /**
  * 智能体并发状态（「智能体」页签用）：直接读 subagents 注册表里"真正在跑"的子会话。
  * 与工具层的 `redteam_agent_slot` 同一套口径，但这里只读不占位。
+ *
+ * 口径（F7/I-6）：`redteam_agent_slot` 的闸门按**根会话**限额；这里如果对所有根会话求和，
+ * 多会话并行时面板的"在跑/剩余"会与闸门漂移。所以请求带 `session` 时只统计该会话解析到的
+ * 根会话，同时仍在 `global` 字段里给出全局数字（不带 session 的旧调用保持全局口径不变）。
  * @param ctx - 插件上下文。
- * @param request - `{ op: 'agentsStatus' }`。
+ * @param request - `{ op: 'agentsStatus', session? }`。
  * @returns JSON 结果，或 undefined 表示不是这个 op。
  */
 async function handleAgentsOp(ctx, request) {
   if (request.op !== 'agentsStatus' && request.op !== 'setAgentsMax') return undefined
   /* 并发上限与工具侧的闸门读同一份设置（settings.json → REDTEAM_MAX_AGENTS → 默认 3），
      改完立即生效、不需要重启 —— 派活时 redteam_agent_slot 每次现读。 */
-  const root = (() => { try { return ctx.redteam.root } catch { return undefined } })()
+  const dataRoot = (() => { try { return ctx.redteam.root } catch { return undefined } })()
   if (request.op === 'setAgentsMax') {
-    const next = saveMaxAgents(root, request.max)
+    const next = saveMaxAgents(dataRoot, request.max)
     return {
       ok: true, max: next, source: 'settings', limit: MAX_AGENTS_LIMIT,
       note: '已保存为 ' + next + ' 个并发执行智能体，**立即生效**（派活时按新值放行，不用重启 dsh web）。',
     }
   }
-  const max = maxAgentsOf(root, process.env)
+  const max = maxAgentsOf(dataRoot, process.env)
   const subagents = ctx.get('subagents')
   const sessions = ctx.get('sessions')
   if (subagents === undefined || subagents === null || sessions === undefined || sessions === null || typeof sessions.list !== 'function') {
     return { ok: false, error: 'subagents / sessions 注册表不可用：读不到并发占用。', max }
   }
-  const children = []
+  if (request.session !== undefined && request.session !== null && typeof request.session !== 'string') {
+    return { ok: false, error: 'session 必须是字符串', max }
+  }
+  const requestSession = typeof request.session === 'string' && request.session !== '' ? request.session : null
+  const scopeRoot = requestSession === null ? null : String(resolveRootSessionId(ctx, requestSession))
+  let roots = []
   try {
-    const roots = sessions.list().filter((s) => {
+    roots = sessions.list().filter((s) => {
       const header = s && s.header
       return header && (header.parentSession === undefined || header.parentSession === null)
     })
-    for (const root of roots) {
-      try {
-        const kids = await directChildEntries(subagents, root.id)
-        for (const k of Array.isArray(kids) ? kids : []) {
-          if (k && k.kind === 'child') children.push({ parent: String(root.id), label: k.label || String(k.id), activity: k.activity, mode: k.mode })
-        }
-      } catch { /* 单个会话读不到就跳过 */ }
-    }
   } catch (error) {
     return { ok: false, error: '列子会话失败：' + (error && error.message ? error.message : String(error)), max }
   }
-  const running = children.filter((c) => c.activity === 'running')
-  return {
-    ok: true, max, used: running.length, free: Math.max(max - running.length, 0),
-    running: running.slice(0, 20), total_children: children.length,
-    source: maxAgentsSourceOf(root, process.env),
+  const rootIds = new Set(roots.map((r) => String(r.id)))
+  const allChildren = []
+  const scopedChildren = []
+  for (const rootRow of roots) {
+    try {
+      const kids = await directChildEntries(subagents, rootRow.id)
+      for (const k of Array.isArray(kids) ? kids : []) {
+        if (!(k && k.kind === 'child')) continue
+        const row = { parent: String(rootRow.id), label: k.label || String(k.id), activity: k.activity, mode: k.mode }
+        allChildren.push(row)
+        if (scopeRoot !== null && String(rootRow.id) === scopeRoot) scopedChildren.push(row)
+      }
+    } catch { /* 单个会话读不到就跳过 */ }
+  }
+  /* 会话解析到的根不在根名册里（冷会话/已回收）：仍尝试按该 id 读一次直接子级，读不到按 0 个算。 */
+  if (scopeRoot !== null && !rootIds.has(scopeRoot)) {
+    try {
+      const kids = await directChildEntries(subagents, scopeRoot)
+      for (const k of Array.isArray(kids) ? kids : []) {
+        if (k && k.kind === 'child') scopedChildren.push({ parent: scopeRoot, label: k.label || String(k.id), activity: k.activity, mode: k.mode })
+      }
+    } catch { /* 读不到就按 0 个在跑 */ }
+  }
+  const runningAll = allChildren.filter((c) => c.activity === 'running')
+  const runningScoped = scopeRoot === null ? runningAll : scopedChildren.filter((c) => c.activity === 'running')
+  const used = runningScoped.length
+  const totalChildren = scopeRoot === null ? allChildren.length : scopedChildren.length
+  const base = {
+    ok: true, max, used, free: Math.max(max - used, 0),
+    running: runningScoped.slice(0, 20), total_children: totalChildren,
+    source: maxAgentsSourceOf(dataRoot, process.env),
     limit: MAX_AGENTS_LIMIT,
     default_max: DEFAULT_MAX_AGENTS,
-    note: '同一会话（靶标）同时最多 ' + max + ' 个执行智能体；默认顺序派活。',
+    scope: scopeRoot === null ? 'global' : 'session',
+    session: requestSession,
+    root_session: scopeRoot,
+    global: { used: runningAll.length, total_children: allChildren.length, running: runningAll.slice(0, 20) },
   }
+  if (scopeRoot !== null) {
+    const otherRunning = Math.max(runningAll.length - used, 0)
+    base.note = '当前会话（靶标）同时最多 ' + max + ' 个执行智能体；默认顺序派活。'
+      + (otherRunning > 0 ? '全局另有 ' + otherRunning + ' 个执行智能体在其它会话中（不计入本会话名额）。' : '')
+      + (rootIds.has(scopeRoot) ? '' : '（当前会话不在 sessions 注册表中，按 0 个在跑统计。）')
+  } else {
+    base.note = '全进程所有会话同时最多 ' + max + ' 个执行智能体（未带 session，按全局统计）；默认顺序派活。'
+  }
+  return base
 }
 
 /**
@@ -837,8 +974,10 @@ async function handleUpdateOp(ctx, request) {
   }
   const result = await applyUpdate(ctx, pre.dir, pkg.name, rawTarget || null)
   if (result.ok !== true) return Object.assign({ current: pkg.version }, result)
+  const bundleNote = bundleRegistrationNote(result.bundleRegistered, pkg.name)
   return Object.assign({ current: pkg.version, latest: request.target || result.installed || null }, result, {
-    note: '已安装，正在重启 dsh web（页面会在几秒内断开，重启完成后刷新即可看到新版本）。重启日志：' + result.restart.log,
+    note: '已安装，正在重启 dsh web（页面会自动等待重连，通常 5–15 秒；也可手动刷新页面）。重启日志：' + result.restart.log
+      + (bundleNote ? ' ' + bundleNote : ''),
   })
 }
 
@@ -888,6 +1027,67 @@ export function resolveRootSessionId(ctx, sessionId) {
 }
 
 /**
+ * 这些 op 的 `engagement` 不是「要操作哪个靶标」，而是可选过滤条件 / 与靶标无关：
+ *   · bootstrap：只是可选地指定优先返回的当前指针；
+ *   · openEngagement：按 name 新建，不走已有靶标；
+ *   · poc* / template*：知识库全局共享（跨靶标），engagement 只作来源过滤（可填显示名），
+ *     dispatch 在这些 op 里根本不会拿 engagement 去拼路径；
+ *   · agentsStatus / version / update* / skill*：host 侧自处理，不碰靶标目录。
+ * 其余 op 的 `engagement` 一律必须是 `store.listEngagements()` 里的已有靶标 id。
+ */
+const ENGAGEMENT_FILTER_OPS = new Set([
+  'bootstrap', 'openEngagement',
+  'pocSearch', 'pocList', 'pocGet', 'pocSave', 'pocUpdate', 'pocDelete', 'pocUse', 'pocStats',
+  'templateSearch', 'templateStats',
+  'agentsStatus', 'setAgentsMax', 'version', 'updateCheck', 'updateApply', 'skillCatalog', 'skillRead',
+])
+
+/* 合法靶标 id 的短缓存：`listEngagements()` 会为每个靶标跑一次 stats，
+   面板一次刷新会发十来个 op，逐个全量枚举太重；缓存 5 秒，未命中时强制刷新一次
+   （刚 openEngagement 新建的靶标立刻可用，不会被旧缓存挡掉）。 */
+const engagementIdCache = new WeakMap()
+const ENGAGEMENT_ID_CACHE_MS = 5000
+function knownEngagementIds(store, force) {
+  const now = Date.now()
+  const hit = engagementIdCache.get(store)
+  if (!force && hit !== undefined && now - hit.at < ENGAGEMENT_ID_CACHE_MS) return hit.ids
+  const ids = store.listEngagements().map((x) => String(x && x.id)).filter((x) => x !== '')
+  engagementIdCache.set(store, { at: now, ids })
+  return ids
+}
+
+/**
+ * `/redteam/api` 入口的 engagement 校验（F3）。
+ *
+ * 业务 op 的 engagement 会被 store 直接拼进路径（`engagements/<id>`）；若不校验，
+ * 借 `savePrompt`/`resetPrompts`/`prompts` 等 op 传 `../outside` 就能逃出数据根写文件。
+ * 这里以 `store.listEngagements()` 的真实目录名白名单为准（store 侧 dirOf/prompts 另有加固），
+ * 同时拒绝任何含路径分隔符 / `..` 的 id。
+ * @param store - RedteamStore 实例。
+ * @param request - 已解析的请求体。
+ * @returns 错误文案；`null` 表示通过。
+ */
+export function validateEngagement(store, request) {
+  if (request === null || request === undefined || typeof request !== 'object') return null
+  const raw = request.engagement
+  if (raw === undefined || raw === null || raw === '') return null
+  if (ENGAGEMENT_FILTER_OPS.has(request.op)) return null
+  if (typeof raw !== 'string') return 'engagement 必须是字符串'
+  if (raw.length > 200 || raw.includes('..') || /[\\/\u0000]/.test(raw) || raw === '.') {
+    return 'engagement 非法：' + JSON.stringify(raw.slice(0, 80))
+  }
+  let known
+  try {
+    known = knownEngagementIds(store, false)
+    if (!known.includes(raw)) known = knownEngagementIds(store, true)
+  } catch (error) {
+    return '无法校验 engagement（读取靶标名册失败）：' + (error && error.message ? error.message : String(error))
+  }
+  if (!known.includes(raw)) return 'engagement 不存在或非法：' + JSON.stringify(raw.slice(0, 120)) + '（只接受已有靶标 id）'
+  return null
+}
+
+/**
  * @param ctx - 插件上下文（已保证 redteam / webServer / skills / agentPresets 可用）。
  */
 export function apply(ctx) {
@@ -926,6 +1126,12 @@ export function apply(ctx) {
       try {
         const raw = await readBody(req)
         const request = raw.trim() ? JSON.parse(raw) : {}
+        /* 入口校验 engagement：只允许已有靶标 id（详见 validateEngagement）。 */
+        const engagementError = validateEngagement(store, request)
+        if (engagementError !== null) {
+          sendJson(res, 400, { ok: false, error: engagementError })
+          return
+        }
         const agentsResult = await handleAgentsOp(ctx, request)
         if (agentsResult !== undefined) {
           sendJson(res, 200, agentsResult)

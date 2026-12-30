@@ -434,8 +434,9 @@ async function openFirstScoreRow() {
    · 「智能体提示词」→「智能体」（并发配置 + 提示词编辑同页）
    · 「当前测试」→「资产测绘」（左侧与 C 段分组同级的入口）
    · 「攻击文件」→「漏洞战果」（子页签 + 每条漏洞的关联文件）
-   故共 9 个页签（新增「凭据与文件」资源页；攻击链页已删除）。 */
-const TAB_LABELS = ['资产测绘', '智能体', '会话隧道', '凭据与文件', '漏洞战果', '得分目标', '报告', '知识库', '技能库']
+   故业务页签共 9 个（新增「凭据与文件」资源页；攻击链页已删除），
+   外加「态势」分区自己的二级页签「态势总览」（共 10 个 role=tab，F5）。 */
+const TAB_LABELS = ['态势总览', '资产测绘', '智能体', '会话隧道', '凭据与文件', '漏洞战果', '得分目标', '报告', '知识库', '技能库']
 
 /* ══════════════════════════════════════════════════════════════════════════
    ⑥ 断言
@@ -448,10 +449,10 @@ for (const shape of ['data', 'empty', 'error']) {
   let out = ''
   try { out = (await renderAll()).texts } catch (error) { err = error }
   ok(err === null && out.length > 0, `[${shape}] 面板渲染不抛异常且有输出（输出 ${out.length} 字符）` + (err ? '：' + err.message : ''))
-  if (shape === 'data') ok(TAB_LABELS.every((t) => out.includes(t)), '9 个页签标签都渲染出来')
+  if (shape === 'data') ok(TAB_LABELS.every((t) => out.includes(t)), '10 个页签标签都渲染出来')
 }
 
-console.log('\n— 9 个页签逐个渲染（有数据 / 空 / 报错）')
+console.log('\n— 10 个页签逐个渲染（有数据 / 空 / 报错）')
 for (const shape of ['data', 'empty', 'error']) {
   responses = makeResponses(shape)
   resetInstances()
@@ -681,7 +682,7 @@ console.log('\n— 页签栏的 ARIA 语义')
   const tabs = hosts.filter((x) => x.props.role === 'tab')
   const list = hosts.filter((x) => x.props.role === 'tablist')
   ok(list.length === 1, '页签栏有 role=tablist（1 个）')
-  ok(tabs.length === 9, '9 个页签都是 role=tab（实际 ' + tabs.length + '）')
+  ok(tabs.length === 10, '10 个页签都是 role=tab（态势总览 + 9 个业务页签，实际 ' + tabs.length + '）')
   ok(tabs.every((x) => x.props['aria-selected'] !== undefined), '每个页签都带 aria-selected（读屏软件据此播报选中态）')
   const selected = tabs.filter((x) => x.props['aria-selected'] === 'true')
   ok(selected.length === 1 && selected[0].props.title !== undefined, '同一时刻只有一个页签是选中态')

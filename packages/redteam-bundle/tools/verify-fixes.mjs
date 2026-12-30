@@ -4,12 +4,16 @@
  *
  * 与 test/ 下的回归测试不同，这里按"用户能感知的行为"组织断言：
  * 一条 = 一个曾经出过问题、现在必须正确的具体现象。
+ *
+ * 这是**手工验收脚本**，不在 test-all.mjs / prepublishOnly 中（发布门禁由
+ * test-all.mjs + build.mjs --check 负责）；修完相关问题后请手动跑一遍，确保全绿。
  */
 import { mkdtempSync, rmSync, existsSync, readFileSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { dirname } from 'node:path'
+import { OMITTED_SKILLS } from './distribution.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repo = join(here, '..', '..', '..')
@@ -24,11 +28,14 @@ try {
   const store = new RedteamStore(root)
   const id = store.openEngagement('验收靶标').id
 
-  console.log('\n【0.1】10 个技能已进仓库，包内技能与仓库一致')
+  console.log('\n【0.1】随包技能 41 个，包内技能与仓库随包技能一致')
   const repoSKills = readdirSync(join(repo, 'skills')).filter((f) => f.endsWith('.md'))
   const pkgSkills = readdirSync(join(repo, 'packages/redteam-bundle/skills')).filter((f) => f.endsWith('.md'))
-  ok(repoSKills === undefined || repoSKills.length === 23, '仓库 skills/ 有 23 个技能（实际 ' + repoSKills.length + '）')
-  ok(pkgSkills.length === repoSKills.length, '包内技能数与仓库一致（' + pkgSkills.length + '）')
+  const shippedSkills = repoSKills.filter((f) => !OMITTED_SKILLS.includes(f))
+  const localOnly = repoSKills.length - shippedSkills.length
+  ok(shippedSkills.length === 41, '仓库里随包技能 41 个（实际 ' + shippedSkills.length + '；本机另有 ' + localOnly + ' 个可选技能不随包）')
+  ok(pkgSkills.length === shippedSkills.length && shippedSkills.every((f) => pkgSkills.includes(f)),
+    '包内技能与仓库随包技能一致（' + pkgSkills.length + ' 个）')
   ok(repoSKills.includes('redteam-setup.md'), 'redteam-setup.md 在仓库里（首次引导闭环不再指向不存在的技能）')
   ok(repoSKills.includes('credential-attack.md'), 'credential-attack.md 不再被 .gitignore 吞掉')
 
@@ -83,7 +90,12 @@ try {
     '报告阶段编号保留真实位置（' + report.stages.map((s) => s.ordinal + ':' + s.code).join(' ') + '）')
   const boundaryStage = report.stages.find((s) => s.code === 'boundary')
   ok(boundaryStage !== undefined && boundaryStage.ordinal === 3, '「边界突破」显示为第 3 阶段（曾经被标成 ②）')
-  ok(report.markdown.includes('## ③ 边界突破'), '导出的 markdown 里阶段标题也是 ③')
+  ok(report.markdown.includes('## 二、得分汇总表') && report.markdown.includes('## 三、得分点复现'),
+    '导出的 markdown 为三段式（资产归属证明 / 得分汇总表 / 得分点复现）')
+  ok(report.markdown.includes('### 2.2 边界突破')
+    && report.markdown.indexOf('### 2.1 互联网资产权限') < report.markdown.indexOf('### 2.2 边界突破')
+    && report.markdown.indexOf('### 2.2 边界突破') < report.markdown.indexOf('### 2.3 内网资产权限'),
+    '阶段标题按 2.1 互联网 → 2.2 边界突破 → 2.3 内网 排序（边界突破落在第 2.2 节）')
 
   console.log('\n【0.9】points 边界校验')
   const before0 = store.listScorePoints(fresh).summary.achievedPoints
@@ -162,7 +174,13 @@ try {
   const pkgJson = JSON.parse(readFileSync(join(repo, 'packages/redteam-bundle/package.json'), 'utf8'))
   ok(existsSync(join(repo, 'packages/redteam-bundle/tools/test-all.mjs')), 'test-all.mjs 存在')
   ok(/test-all\.mjs/.test(pkgJson.scripts.prepublishOnly), 'prepublishOnly 会跑全量测试（不再只跑 bundle.test）')
-  ok(/^0\.11\./.test(pkgJson.version), '包版本与代码注释里的 v0.11.x 对齐（实际 ' + pkgJson.version + '）')
+  ok(/^\d+\.\d+\.\d+$/.test(pkgJson.version), '包版本是合法 semver（当前 v' + pkgJson.version + '）')
+  ok(pkgJson.description.includes('41 个随 npm 包技能'), 'package.json description 的技能数与随包技能一致（41）')
+  const bundleReadme = readFileSync(join(repo, 'packages/redteam-bundle/README.md'), 'utf8')
+  ok(bundleReadme.includes('vuln-scan 49 / exploit 55 / internal-recon 40 / internal 56'),
+    'README 的 profile 工具数与实现一致（recon 38 / assess 40 / vuln-scan 49 / exploit 55 / internal-recon 40 / internal 56）')
+  ok(bundleReadme.includes('三段式红队得分报告') && !bundleReadme.includes('四段式红队得分报告'),
+    'README 的报告口径是「三段式红队得分报告」')
   ok(DEFAULT_SCORE_POINTS.length === 25, '得分点 25 条（18 权限 + 4 边界 + 3 加成）')
   ok(new Set(DEFAULT_SCORE_POINTS.map((p) => p.rule)).size === 25, 'rule 编号唯一（不再出现重复的 19 与空号）')
 } finally {

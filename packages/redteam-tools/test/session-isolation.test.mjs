@@ -222,14 +222,14 @@ ok(withStep.credentials.length === 1 && withStep.credentials[0].source === '注�
 ok(withStep.tunnels.length === 1 && withStep.tunnels[0].command.includes('suo5-linux-amd64'),
   '报告：隧道带出搭建命令与监听地址')
 ok(withStep.how.includes('CVE-2021-22205'), '报告：how 一句话说清靠什么漏洞拿到')
-/* 四段式改版后，每条成果的"这一步怎么做的"落在「结果 / 复现」，
+/* 报告改版后，每条成果的"这一步怎么做的"落在「结果 / 复现」，
    不再单列「动作记录」。要求不变：必须有可照着做的复现入口。 */
 ok(report.markdown.includes('## 三、得分点复现') && /\*\*结果\*\*：/.test(report.markdown),
   '报告 markdown：包含得分点复现与结果说明')
 ok(/```(http|bash)/.test(report.markdown)
   && (report.markdown.includes('curl -F') || report.markdown.includes('POST /')),
   '报告 markdown：给出可复制的报文或命令')
-/* 四段式第一段是资产证明，列出得分资产；发现时间不再单列（控制台资产测绘仍保留）。 */
+/* 第一段是资产归属证明，列出得分资产；发现时间不再单列（控制台资产测绘仍保留）。 */
 ok(report.markdown.includes('## 一、资产归属证明')
   && report.markdown.includes('10.9.9.9'),
   '报告 markdown：资产证明列出得分资产')

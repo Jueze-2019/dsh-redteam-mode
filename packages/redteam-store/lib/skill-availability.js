@@ -18,9 +18,9 @@
  *
  * 不判定：语义正确性、权限、目标可达性 —— 那些只有真打一次才知道。
  */
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { resolve } from 'node:path'
+import { resolve, sep } from 'node:path'
 import { fixesForIssue } from './skill-fixes.js'
 
 /** 解析 $DSH_HOME / ${DSH_HOME} / ~（技能正文里几种写法都有）。 */
@@ -59,11 +59,70 @@ export function referencedPathsOf(content) {
   return Array.from(out)
 }
 
+/**
+ * 已从工具集移除、但旧版技能副本里仍可能教模型调用的工具名与替代做法。
+ * PR-03：`$DSH_HOME/skills` 里的旧副本会覆盖随包新版，旧正文还在要求调用
+ * `redteam_chain_add`（该工具已移除），模型照做会调用不存在的工具。
+ */
+export const OBSOLETE_TOOL_REFS = [
+  {
+    name: 'redteam_chain_add',
+    replacement: '动作记录已并入 redteam_score_hit：把实际命令/回显写进 command/result 会自动生成步骤',
+  },
+]
+
+/** 否定/历史说明语境：提到旧工具是为了说明"不再用它"，不算过时引用。 */
+const OBSOLETE_NEGATION = /不再|已移除|已废弃|已删除|已下线|不要|切勿|勿用|无需|废弃|停用/
+
+/**
+ * 从技能正文里找出仍要求调用已移除工具的地方。
+ * 逐行判断语境：`redteam_chain_add 不再单独调` 这类说明不计入，避免误伤新版技能。
+ * @param content - 技能正文。
+ * @returns 命中的旧工具引用（`{ name, replacement }` 数组）。
+ */
+export function obsoleteRefsOf(content) {
+  const text = String(content || '')
+  const out = []
+  for (const ref of OBSOLETE_TOOL_REFS) {
+    const re = new RegExp(ref.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g')
+    let m
+    let used = false
+    while ((m = re.exec(text)) !== null) {
+      const lineStart = text.lastIndexOf('\n', m.index - 1) + 1
+      const lineEnd = text.indexOf('\n', m.index)
+      const line = text.slice(lineStart, lineEnd === -1 ? text.length : lineEnd)
+      if (OBSOLETE_NEGATION.test(line)) continue
+      used = true
+      break
+    }
+    if (used) out.push(ref)
+  }
+  return out
+}
+
+/** 路径是否仍在根目录内（先词法 resolve，再 realpath 防符号链接逃逸）。 */
+function pathStaysInRoot(root, file) {
+  const absRoot = resolve(root)
+  const abs = resolve(file)
+  if (abs !== absRoot && !abs.startsWith(absRoot + sep)) return false
+  try {
+    const realRoot = realpathSync(absRoot)
+    const real = realpathSync(abs)
+    return real === realRoot || real.startsWith(realRoot + sep)
+  } catch { return false }
+}
+
 /** 从某个技能根里读同名技能的正文（读不到返回 null）。 */
 export function readSkillFromRoot(root, name) {
   if (typeof root !== 'string' || root === '') return null
-  for (const dir of [root, resolve(root, String(name || ''))]) {
-    for (const file of [resolve(dir, String(name || '') + '.md'), resolve(dir, 'SKILL.md')]) {
+  const raw = String(name === undefined || name === null ? '' : name).trim()
+  /* 技能名必须是单段：`../x`、`a/b`、空名一律拒绝，不能借它读技能根之外的 .md。 */
+  if (raw === '' || raw === '.' || raw === '..' || /[\\/\0]/.test(raw)) return null
+  const absRoot = resolve(root)
+  for (const dir of [absRoot, resolve(absRoot, raw)]) {
+    if (dir !== absRoot && !dir.startsWith(absRoot + sep)) continue
+    for (const file of [resolve(dir, raw + '.md'), resolve(dir, 'SKILL.md')]) {
+      if (!pathStaysInRoot(absRoot, file)) continue
       try { if (existsSync(file)) return { path: file, content: readFileSync(file, 'utf8') } } catch { /* 继续试下一个 */ }
     }
   }
@@ -115,6 +174,15 @@ export function checkSkill(skill, options = {}) {
     }
   }
   if (file !== null && !existsSync(file)) addIssue('file-missing', '技能文件不存在：' + file, { file })
+
+  /* 旧版技能副本：正文还在要求调用已移除的工具（如 redteam_chain_add）。
+     内容能读、环境也齐，但照做会失败，必须显式提示"这是旧副本，请同步新版"。 */
+  for (const ref of obsoleteRefsOf(content)) {
+    addIssue('obsolete',
+      '技能正文仍要求调用已移除的工具 `' + ref.name + '`：这是旧版技能副本，照做会调用不存在的工具；'
+      + '请同步为随包新版（' + ref.replacement + '）',
+      { tool: ref.name, replacement: ref.replacement })
+  }
 
   const envNames = requiredEnvOf(content)
   const missingEnv = envNames.filter((n) => !env[n])

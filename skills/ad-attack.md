@@ -55,7 +55,7 @@ bloodhound-python -u <user> -p '<pass>' -d <domain> -dc <DC_IP> -c All
 
 ## 证据与记分
 
-- 凭据/哈希/票据：`redteam_credential_add`（`secret_type` 写 ntlm/kerberos，`source` 写 Kerberoast/AS-REP/DCSync/ACL）；
+- 凭据/哈希/票据：`redteam_credential_add`（明文写 `secret_value`，`secret_type` 写 ntlm/kerberos，`source` 写 Kerberoast/AS-REP/DCSync/ACL，`secret_ref` 指向 `runs/` 证据）；
 - 登录/会话：`redteam_access_add`（method=smb/winrm/ldap）；
 - 得分：域控/堡垒机/SSO/终端管理 → `central-system`；域名/DNS 控制 → `domain-control`；普通主机 → `server-host`；命令写进 `redteam_score_hit` 的 `command`/`result`。
 - 高价值结果（域控、ADCS）必须换命令/重新登录复核。

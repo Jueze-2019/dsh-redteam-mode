@@ -8,7 +8,7 @@
  * 生效顺序：settings.json → 环境变量 `REDTEAM_MAX_AGENTS` → 默认 3。
  * 工具侧（redteam_agent_slot 闸门）与面板侧（「智能体」页）读的是同一份，避免两处口径漂移。
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 /** 默认并发上限（用户口径：整个项目默认 3 个执行智能体）。 */
@@ -31,11 +31,29 @@ export function readSettings(root) {
   } catch { return {} }
 }
 
-/** 合并写入若干项设置，返回写入后的完整设置。 */
+/**
+ * 合并写入若干项设置，返回写入后的完整设置。
+ *
+ * 原子写：先写同目录临时文件再 rename 覆盖。直接 writeFileSync 覆盖有两个坑：
+ *   · 进程崩溃/断电时留下半截 JSON，下次 readSettings 会静默回退 `{}`，
+ *     用户会以为设置"自己丢了"；
+ *   · 并发保存时后写者覆盖前写者（读-改-写之间没有互斥）。
+ * 临时文件 + rename 保证目标文件任何时刻都是一份完整 JSON；进程内同步读写本身
+ * 不会交错，跨进程的并发场景至少不会写坏文件。
+ */
 export function writeSettings(root, patch) {
+  const dir = String(root || '.')
   const next = Object.assign({}, readSettings(root), patch)
-  mkdirSync(String(root || '.'), { recursive: true })
-  writeFileSync(settingsPathOf(root), JSON.stringify(next, null, 2) + '\n', 'utf8')
+  const target = settingsPathOf(root)
+  mkdirSync(dir, { recursive: true })
+  const tmp = target + '.tmp-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2)
+  try {
+    writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', 'utf8')
+    renameSync(tmp, target)
+  } catch (error) {
+    try { rmSync(tmp, { force: true }) } catch { /* 清临时文件失败不掩盖原错误 */ }
+    throw error
+  }
   return next
 }
 

@@ -600,7 +600,7 @@ export const CSS = String.raw`
 .rt-concl-extra summary{cursor:pointer;white-space:nowrap}
 
 
-/* 报告四段式全文：展开即全屏预览，不再挤在侧栏里 */
+/* 报告三段式全文：展开即全屏预览，不再挤在侧栏里 */
 .rt-rep-full[open]::before{content:'';position:fixed;inset:0;background:rgba(0,0,0,.48);z-index:9997}
 .rt-rep-full[open]>.rt-rep-full-body{position:fixed;inset:3vh 3vw;z-index:9998;background:var(--dsw-alias-bg-layer-1);
   border:1px solid var(--dsw-alias-border-l1);border-radius:8px;padding:12px 16px;overflow:auto;

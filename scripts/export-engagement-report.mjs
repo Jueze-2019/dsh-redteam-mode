@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 把一个靶标的四段式得分报告导出成**可移动的交付包**：`<outDir>/<靶标>-红队得分报告.md` + `<outDir>/shots/`。
+ * 把一个靶标的三段式得分报告导出成**可移动的交付包**：`<outDir>/<靶标>-红队得分报告.md` + `<outDir>/shots/`。
  *
  * 为什么要这个脚本（面板上的「下载 .md」不够用）：
  *   · 面板下载的 markdown 里，证据截图走的是**绝对路径**（`~/.dsh/redteam/engagements/<靶标>/shots/x.png`）——

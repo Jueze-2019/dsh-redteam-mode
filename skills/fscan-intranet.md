@@ -189,10 +189,10 @@ redteam_asset_add  { engagement, ip, source: "fscan", tags: ["internal"] }
 # 每个开放端口/服务
 redteam_asset_add  { engagement, ip, port, service, banner }   # 或 asset_link 关联
 # 爆破/未授权成功的凭据与访问
-redteam_credential_add { engagement, host, username, secret_type, secret_ref: "runs/fscan-<段>.txt" }
+redteam_credential_add { engagement, host, username, secret_type, secret_value: "<明文口令/哈希>", secret_ref: "runs/fscan-<段>.txt" }   # secret_value 必填（明文），secret_ref 作证据引用
 redteam_access_add     { engagement, host, username, method: "ssh", privilege, session_ref }
-# 确认的漏洞（request/response 或等价证据）
-redteam_vuln_add   { engagement, target, name: "Redis 未授权访问", severity: "high", evidence_ref }
+# 确认的漏洞（evidence 必填；request/response 建议带上）
+redteam_vuln_add   { engagement, target, title: "Redis 未授权访问", severity: "high", evidence: "<回显/请求片段>", request, response }
 ```
 
 **纪律**：`-o` 的输出文件是证据，拷回 `runs/`；不要只在终端里看一眼就算数。

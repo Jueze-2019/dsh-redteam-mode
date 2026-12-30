@@ -58,8 +58,8 @@ impacket-secretsdump <domain>/<admin>:<pass>@<DC_IP> -just-dc
 #    哈希拿到后用 credential-attack 离线破解，或直接 PtH（见下）
 ```
 
-**输出处理**：dump 出的 `NTLM` 哈希逐条 `redteam_credential_add`（`source=凭据转储`，
-明文的口令写 `secret_value`，哈希写 `note` 或 `secret_value` 并标注类型），文件存 `runs/`。
+**输出处理**：dump 出的 `NTLM` 哈希逐条 `redteam_credential_add`（`source=凭据转储`；
+口令/哈希明文写 `secret_value`（必填，`secret_type` 标 password/ntlm），`secret_ref` 指 `runs/` 下证据文件，`note` 补充类型）。
 
 ## 二、Pass-the-Hash（PtH，不用破解直接横向）
 
@@ -143,7 +143,7 @@ ssh -i "$KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new <user>@<host>
 # 经隧道示例：ssh -i "$KEY" -o ProxyCommand='nc -X 5 -x 127.0.0.1:1080 %h %p' <user>@<内网IP> 'id'
 ```
 
-- 私钥权限 600，只把**路径**写进 `redteam_credential_add` 的 `secret_ref`，不写私钥内容；
+- 私钥权限 600。`redteam_credential_add` 的 `secret_value` 必填：填私钥明文（`secret_type=key`；库只在本机，面板直显供复用），`secret_ref` 写 `runs/ssh/` 下的私钥路径作证据引用；私钥正文不进命令行/报告/cleanup detail/对话（报告导出默认脱敏）。若策略不允许完整私钥落库，`secret_value` 填脱敏占位（如 `ssh-key:<host>-<user>@runs/ssh/<file>`）并保留 `secret_ref`，不能留空（工具会拒绝）；
 - `redteam_access_add` 记 `method=ssh`、`username`、`session_ref=<私钥路径>`；
 - `redteam_cleanup` 记 `kind=ssh_key`、`location=<用户@host>`、`status=kept`（这是有意保留给用户的入口）；
 - 目标没有 SSH / 禁止密钥登录：回退 RDP 或 WebShell，不要强改 sshd 配置；
@@ -167,7 +167,7 @@ ssh -i "$KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new <user>@<host>
 2. **核心系统记分**：打到域控/堡垒机/运维平台/数据库集群 → `central-system`；
    拿到大量数据 → `bigdata-system`（**必须写实际条数，≥100 万条才算**）。
 3. **凭据落库**：`redteam_credential_add`，`source` 写清（`凭据转储`/`Kerberoasting`/`AS-REP`/`凭据复用`/`离线破解`），
-   `tool` 写实际命令原文，明文口令写 `secret_value`，文件路径写 `secret_ref`。
+   `tool` 写实际命令原文，口令/哈希明文写 `secret_value`（必填），文件路径写 `secret_ref`。
 4. **访问会话落库**：`redteam_access_add`（`method=smb`/`wmi`/`pth`/`kerberos`/`ssh`/`rdp`）。
 5. 记分时把实际命令/回显放进 `redteam_score_hit` 的 `command`/`result`，不需要再单独写 chain。
    **`tool` 写实际命令原文**（含 `-hashes`、`-k -no-pass` 等关键参数，以及 `proxychains4 -f ...` 前缀），

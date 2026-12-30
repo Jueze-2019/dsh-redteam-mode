@@ -13,7 +13,7 @@ dsh plugin --profile web add dsh-redteam-mode
 装完重启一次 `dsh web`，然后在**设置 → 插件市场**里就能看到它（也可以直接在上面搜
 `redteam`）。插件自带 `红队模式` 与 41 个技能（含 AD/云/网络设备/数据/C2 等专项技能），不需要手动拷任何文件。
 
-> **版本对应**：DSH **0.4 及以上**用 **0.16.5 及更新的版本**；DSH **0.2.1 及以上、0.4 以下**用 **0.16.1**；DSH **0.1.7–0.2.0** 用
+> **版本对应**：DSH **0.4 及以上**用 **0.16.6 及更新的版本**；DSH **0.2.1 及以上、0.4 以下**用 **0.16.1**；DSH **0.1.7–0.2.0** 用
 > 0.12.1–0.13.1；DSH **0.1.6 及更低**用 0.12.0 及更早版本。0.12.0 及更早的插件在
 > DSH 0.1.7+ 上，新建会话的模式列表里不会出现「红队模式」（资产库、控制台、工具与技能都不受影响）。
 >
@@ -44,7 +44,7 @@ node node_modules/dsh-redteam-mode/lib/migrate-legacy-rows.mjs                  
 | 能力 | 说明 |
 | --- | --- |
 | 六个执行角色 | 信息收集 / 资产梳理 / 漏洞发现 / 漏洞利用 / 内网信息收集 / 内网渗透，主会话只做调度与指挥 |
-| 角色工具裁剪 | 6 个 `redteam-worker-*` 预设按 profile 裁剪工具（recon 38 / assess 40 / vuln-scan 47 / exploit 53 / internal-recon 38 / internal 54；默认全部 63） |
+| 角色工具裁剪 | 6 个 `redteam-worker-<角色>` 预设按 profile 裁剪工具（recon 38 / assess 40 / vuln-scan 49 / exploit 55 / internal-recon 40 / internal 56；通用 `redteam-worker` 与主会话默认全部 63） |
 | 资产测绘 | C 段按内外网分组、端口/服务/指纹/域名/Web 标题、易打性评估、测试状态 |
 | 得分目标 | 得分点可编辑、命中记录一行一条；自建账号不计分；**账号权限与数据库权限按「同一资产 + 同一端口」封顶**（拿到最高权限账号即该服务拿满，同服务再刷账号标「服务已拿满 · 不计分」），其余得分点仍不设数量上限 |
 | 会话隧道 | WebShell 与隧道状态、连通性实测、**是否跨越靶标边界**的判定 |
@@ -70,7 +70,7 @@ redteam_scope_check         核对 IP/URL 是否在靶标授权 scope 内
 redteam_vuln_add            落库一个漏洞（带 severity/status/gained）
 redteam_score_hit           记一次得分（command/result 自动生成动作记录；自建账号不计分；同服务只算一次）
 redteam_data_proof          P1 敏感数据结构化证明（字段/条数/样本/来源，≥1 万条标 meets_threshold）
-redteam_score_report        生成「四段式红队得分报告」
+redteam_score_report        生成「三段式红队得分报告」
 redteam_sessions            一屏看 WebShell / 隧道 / 凭据 / 会话
 redteam_pivot_probe          经 SOCKS5 实测多个内网 host:port 的可达矩阵
 redteam_cleanup              上传的马/临时账号/隧道/文件清理台账
@@ -86,8 +86,17 @@ redteam_poc_add             把验证有效的通用 POC/EXP 回填知识库（�
 ```sh
 node packages/redteam-bundle/tools/build.mjs          # 生成
 node packages/redteam-bundle/tools/build.mjs --check  # 只校验是否漂移（CI 用）
+node packages/redteam-store/tools/gen-prompts.mjs --check  # 提示词源与 core.js 是否同步
 node packages/redteam-bundle/test/bundle.test.mjs     # 打包契约 + 泄露 + 自举自检
+node packages/redteam-bundle/tools/verify-fixes.mjs   # 手工端到端验收（不在 test-all 中）
 ```
+
+## 已知限制
+
+- **隐藏 worker 预设只是名册约定，不是权限边界**：`agentPresets/list`（模式选择器 / 设置页）只显示红队主模式，但 `agentPresets/read`、`pluginInventory/list`、`agentPresets/select` 仍可按 id 访问 7 个 `redteam-worker*` 预设；被隐藏行的 `broken` / `isDefault` 诊断也不会出现在名册里。某个 worker 损坏时请到 `pluginInventory` 或日志里看。
+- **worker 子会话标签可能退化为原始 id**：DSH 0.4 的会话标签在 `agentPresets/list` 找不到对应预设时会显示 `redteam-worker-recon` 这类 id，而不是预设显示名（`红队执行角色 · 信息收集`）；插件层无法在名册缺失时改写该标签，需要 DSH 侧在 option 缺失时回退 `agentPresets.label`。
+- **`subagent_fork` 不选择角色预设**：fork 的子会话继承主预设（指挥 persona + 全部工具），不走 `redteam-worker` 的裁剪与叶子约束。主提示词已要求派执行角色只用 `subagent` + `agent_preset`；若要从工具层彻底禁止 fork，可在自己的预设副本里把 `tool-subagent-fork` 行设为 `disabled: true`。
+- **两个可选技能不随 npm 包分发**：`rea-reverse-engineering`（依赖 REA）与 `egress-ip-rotate`（本机代理环境）；随包提示词/技能只做条件引用（`<available_skills>` 里存在才加载）。需要时放到 `$DSH_HOME/skills/`。
 
 ## 授权与合规
 

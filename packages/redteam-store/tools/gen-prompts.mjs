@@ -3,7 +3,11 @@
  *
  * 提示词改成两个源文件维护，避免"几百行模板字符串塞在 3600 行代码里"：
  *   · prompts.src.js    —— 公共段落（授权 / 记分 / 查库 / 落库溯源 / 交付口径）
- *   · prompts.roles.md  —— 六个角色正文（`<!-- role:xxx -->` 分段）
+ *   · prompts.roles.md  —— 七个角色正文（`<!-- role:xxx -->` 分段）
+ *
+ * 公共段落按角色选择（ROLE_COMMONS）：只读角色与 vuln-scan 用不含本 profile
+ * 被裁工具的变体，避免提示词要求调用工具目录里不存在的写工具。生成器是幂等的
+ * （`--check` 只校验不写盘），重复运行不会累积哨兵或改动正文。
  *
  * 本脚本把它们拼成 core.js 中间那段（const COMMON_* + export const DEFAULT_PROMPTS），
  * 前后从现有 core.js 原样保留 —— 也就是说 **core.js 仍是最终产物**，
@@ -20,6 +24,8 @@ const libDir = join(here, '..', 'lib')
 const corePath = join(libDir, 'core.js')
 const srcPath = join(libDir, 'prompts.src.js')
 const rolesPath = join(libDir, 'prompts.roles.md')
+/** `--check`：只比对生成结果与仓库 core.js，不写盘（CI / 发布前校验用）。 */
+const CHECK = process.argv.includes('--check')
 
 /** core.js 里提示词区段的哨兵标记：生成器只认它，重复生成因此天然幂等。 */
 const SENTINEL = '// __REDTEAM_PROMPTS_BLOCK__'
@@ -27,14 +33,22 @@ const SENTINEL = '// __REDTEAM_PROMPTS_BLOCK__'
 const START_RE = /^const COMMON_[A-Z_]+ = /
 const END_RE = /^\/\* -+ 统一操作分发 \*\/$/
 
-/** 每个角色拼接哪些公共段落。顺序即正文里的出现顺序。 */
+/**
+ * 每个角色拼接哪些公共段落。顺序即正文里的出现顺序。
+ *
+ * ⚠️ 这里必须与 packages/redteam-tools/lib/index.js 的 PROFILE_EXCLUDES 对齐：
+ * 被本角色 profile 裁掉的工具名绝不能出现在该角色的最终提示词里（否则模型会
+ * 去调用一个工具目录里不存在的工具）。只读/评估角色用 EVIDENCE_READ，vuln-scan 用
+ * SCORE_RULES_VULN + EVIDENCE_VULN；exploit/internal 保留完整版本。
+ * packages/redteam-store/test/prompt-profile-consistency.test.mjs 会锁住这条约束。
+ */
 const ROLE_COMMONS = {
   plan: ['ENV', 'AUTH'],
-  recon: ['AUTH', 'SAFETY', 'DEVIATION', 'EXTERNAL', 'DB_LOOKUP', 'EVIDENCE', 'HANDOFF'],
-  assess: ['AUTH', 'SAFETY', 'DEVIATION', 'EXTERNAL', 'DB_LOOKUP', 'EVIDENCE', 'HANDOFF'],
-  'vuln-scan': ['AUTH', 'SAFETY', 'DEVIATION', 'EXTERNAL', 'SCORE_RULES', 'DB_LOOKUP', 'EVIDENCE', 'HANDOFF'],
+  recon: ['AUTH', 'SAFETY', 'DEVIATION', 'EXTERNAL', 'DB_LOOKUP', 'EVIDENCE_READ', 'HANDOFF'],
+  assess: ['AUTH', 'SAFETY', 'DEVIATION', 'EXTERNAL', 'DB_LOOKUP', 'EVIDENCE_READ', 'HANDOFF'],
+  'vuln-scan': ['AUTH', 'SAFETY', 'DEVIATION', 'EXTERNAL', 'SCORE_RULES_VULN', 'DB_LOOKUP', 'EVIDENCE_VULN', 'HANDOFF'],
   exploit: ['AUTH', 'SAFETY', 'DEVIATION', 'EXTERNAL', 'SCORE_RULES', 'BOUNDARY', 'DB_LOOKUP', 'EVIDENCE', 'HANDOFF'],
-  'internal-recon': ['AUTH', 'SAFETY', 'DEVIATION', 'EXTERNAL', 'DB_LOOKUP', 'EVIDENCE', 'HANDOFF'],
+  'internal-recon': ['AUTH', 'SAFETY', 'DEVIATION', 'EXTERNAL', 'DB_LOOKUP', 'EVIDENCE_READ', 'HANDOFF'],
   internal: ['AUTH', 'SAFETY', 'DEVIATION', 'EXTERNAL', 'SCORE_RULES', 'BOUNDARY', 'DB_LOOKUP', 'EVIDENCE', 'HANDOFF'],
 }
 
@@ -119,7 +133,10 @@ function main() {
   if (startIdx < 0) {
     throw new Error('既找不到 ' + SENTINEL + '，也找不到 COMMON_AUTH / 「角色公共段落」注释头')
   }
-  /* 起点往上吃掉紧邻的注释头（属于本区段） */
+  /* 起点往上吃掉紧邻的连续哨兵（历史版本每跑一次多留一行，v0.16.5 前 core.js 里
+     积累了 67 行）；然后吃掉属于本区段的注释头。只吃掉"连续"的哨兵，不会误伤
+     更早的、属于上一段代码的注释。 */
+  while (startIdx > 0 && lines[startIdx - 1].trim() === SENTINEL) startIdx -= 1
   while (startIdx > 0 && /^\s*(\*|\/\*)/.test(lines[startIdx - 1])) startIdx -= 1
   const head = lines.slice(0, startIdx).join('\n')
   const tail = lines.slice(endIdx).join('\n')
@@ -137,10 +154,7 @@ function main() {
   }
 
   const parts = []
-  /* 把哨兵写进产物：下一次生成靠它精确定位区段起点。
-     只在 core.js 里留"最后一处 COMMON_* 常量"来兜底是不可靠的 ——
-     新加一个排在 COMMON_AUTH 之前的公共段落（如 COMMON_ENV）就会漏掉它。 */
-  parts.push(SENTINEL)
+  /* 哨兵由 out 统一写一次（见文件末尾），这里不再重复 push —— 否则每次生成多留一行。 */
   parts.push('/* ------------------------------------------------------------------ 角色公共段落')
   parts.push('')
   parts.push('   由 packages/redteam-store/tools/gen-prompts.mjs 生成，**不要直接改这一段**：')
@@ -148,7 +162,7 @@ function main() {
   parts.push('   现在 core.js 是唯一运行时产物，运行时不读那两个源文件。 */')
   parts.push('')
   /* 公共段落的输出顺序 = 这里的顺序（也是 core.js 里 const 的声明顺序，必须在使用之前） */
-  for (const key of ['ENV', 'AUTH', 'SAFETY', 'DEVIATION', 'EXTERNAL', 'SCORE_RULES', 'BOUNDARY', 'DB_LOOKUP', 'EVIDENCE', 'HANDOFF']) {
+  for (const key of ['ENV', 'AUTH', 'SAFETY', 'DEVIATION', 'EXTERNAL', 'SCORE_RULES', 'SCORE_RULES_VULN', 'BOUNDARY', 'DB_LOOKUP', 'EVIDENCE', 'EVIDENCE_VULN', 'EVIDENCE_READ', 'HANDOFF']) {
     const section = commons[key]
     if (section === undefined) continue
     parts.push('const ' + section.key + ' = `' + section.raw + '`')
@@ -157,8 +171,10 @@ function main() {
 
   parts.push('/* ------------------------------------------------------------------ 角色提示词')
   parts.push('')
-  parts.push('   七个角色 = 主会话（指挥）+ 六个执行角色。每个角色正文末尾按固定顺序')
-  parts.push('   拼接公共段落（授权 → 安全边界 → 记分 → 边界判定（仅 exploit/internal）→ 查库 → 落库溯源 → 交付口径）。')
+  parts.push('   七个角色 = 主会话（指挥）+ 六个执行角色。每个角色按 ROLE_COMMONS 在正文末尾')
+  parts.push('   拼接适用的公共段落：只读/评估角色（recon/assess/internal-recon）用 EVIDENCE_READ，')
+  parts.push('   vuln-scan 用 SCORE_RULES_VULN + EVIDENCE_VULN，exploit/internal 用完整版；')
+  parts.push('   这样提示词不会要求调用被本角色 profile 裁掉的工具。')
   parts.push('   角色的 code 同时是提示词文件名（agents/<code>.md）与库里的 agent 列取值。 */')
   parts.push('')
   parts.push('export const DEFAULT_PROMPTS = {')
@@ -179,8 +195,16 @@ function main() {
   parts.push('')
 
   const out = head + '\n' + SENTINEL + '\n' + parts.join('\n') + '\n' + tail
-  writeFileSync(corePath, out, 'utf8')
   const total = order.reduce((n, r) => n + roles[r].length, 0)
+  if (CHECK) {
+    if (core !== out) {
+      console.error('✗ core.js 里的提示词区段与源文件不同步；运行 node packages/redteam-store/tools/gen-prompts.mjs 重新生成')
+      process.exit(1)
+    }
+    console.log(`✓ 提示词已同步：${order.length} 个角色（${Object.keys(commons).length} 个公共段落），正文合计 ${total} 字符（--check）`)
+    return
+  }
+  writeFileSync(corePath, out, 'utf8')
   console.log(`✓ 提示词已生成：${order.length} 个角色（${Object.keys(commons).length} 个公共段落），正文合计 ${total} 字符`)
 }
 

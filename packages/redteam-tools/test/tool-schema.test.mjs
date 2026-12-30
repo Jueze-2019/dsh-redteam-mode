@@ -162,8 +162,32 @@ const wsAdd = byName.get('redteam_webshell_add')
 ok(wsAdd.parameters.shell_type !== undefined, 'redteam_webshell_add 提供 shell_type')
 ok(/behinder|godzilla|冰蝎|哥斯拉/.test(String(wsAdd.parameters.shell_type.description)),
   'shell_type 描述里写明合法值（behinder / godzilla）')
+ok(wsAdd.parameters.shell_type.required === true, 'shell_type 必填（execute 也会兜底校验）')
+ok(Array.isArray(wsAdd.parameters.shell_type.enum)
+  && ['godzilla', 'behinder', 'antSword', 'antsword', 'custom', 'other'].every((v) => wsAdd.parameters.shell_type.enum.includes(v)),
+  'shell_type enum 与 store 对齐（godzilla / behinder / antSword / antsword / custom / other）')
+ok(/等价/.test(String(wsAdd.parameters.shell_type.description)) && /custom/.test(String(wsAdd.parameters.shell_type.description)),
+  'shell_type 描述说明 other 与 custom 等价（不再只说"只能填 other"）')
 ok(/self-only|target-outbound|target-http|target-agent/.test(String(tunnelAdd.parameters.entry_kind.description)),
   'entry_kind 描述里写明四种合法值')
+
+/* ── L-5 / L-2 / PR-02：schema 与 store/描述对齐 ───────────────────────── */
+const va = byName.get('redteam_vuln_add')
+ok(va.parameters.evidence.required === true, 'redteam_vuln_add.evidence 必填（空证据漏洞不入库）')
+const ca = byName.get('redteam_credential_add')
+ok(ca.parameters.secret_value.required === true, 'redteam_credential_add.secret_value 必填（明文落库）')
+const sp = byName.get('redteam_score_point_save')
+ok(sp.parameters.name.required !== true, 'redteam_score_point_save.name 非必填（内置点只传 id+enabled 即可）')
+const aa = byName.get('redteam_asset_add')
+ok(Array.isArray(aa.parameters.state.enum) && ['live', 'dead', 'unknown'].every((v) => aa.parameters.state.enum.includes(v)),
+  'redteam_asset_add.state 带 live/dead/unknown 枚举')
+for (const name of ['redteam_host', 'redteam_asset', 'redteam_data_proof', 'redteam_cleanup', 'redteam_score_hit']) {
+  ok(byName.get(name).parameters.agent !== undefined, name + ' 提供 agent 归属参数（不再只能落到 plan）')
+}
+ok(String(rolePrompt.description).includes('内网信息收集'), 'redteam_role_prompt 描述补上“内网信息收集”')
+ok(/plan/.test(String(rolePrompt.description)) && /主会话/.test(String(rolePrompt.description)),
+  'redteam_role_prompt 描述明确 plan（主会话）不在可读范围')
+ok(!rolePrompt.parameters.role.enum.includes('plan'), 'redteam_role_prompt.role enum 不含 plan（与 ROLE_ORDER 一致）')
 
 
 
@@ -191,6 +215,7 @@ const allTools = collect('all')
 const reconTools = collect('recon')
 const assessTools = collect('assess')
 const vulnTools = collect('vuln-scan')
+const exploitTools = collect('exploit')
 const internalReconTools = collect('internal-recon')
 ok(allTools.size === 63, 'profile=all 不裁剪（63 个工具）')
 ok(reconTools.size < allTools.size && !reconTools.has('redteam_score_hit') && !reconTools.has('redteam_tunnel_add') && reconTools.has('redteam_asset_add'),
@@ -199,6 +224,9 @@ ok(assessTools.has('redteam_asset_assess') && !assessTools.has('redteam_vuln_add
   'assess profile 保留评估工具、裁掉漏洞/入口写操作（' + assessTools.size + ' 个）')
 ok(vulnTools.has('redteam_vuln_add') && vulnTools.has('redteam_score_hit') && !vulnTools.has('redteam_tunnel_add'),
   'vuln-scan profile 保留漏洞发现/记分/单资产覆盖（' + vulnTools.size + ' 个）')
+ok(exploitTools.size === 55 && exploitTools.has('redteam_vuln_add') && exploitTools.has('redteam_webshell_add')
+  && exploitTools.has('redteam_score_hit') && !exploitTools.has('redteam_asset_assess'),
+  'exploit profile 保留漏洞利用/记分、裁掉评估（55 个）')
 ok(internalReconTools.size === 40 && internalReconTools.has('redteam_asset_add') && !internalReconTools.has('redteam_score_hit'),
   'internal-recon profile 保留资产入库/query/主机覆盖，裁掉记分/利用（' + internalReconTools.size + ' 个）')
 const internalTools = collect('internal')

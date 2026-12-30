@@ -25,18 +25,26 @@ export function normalizeShellType(value) {
   if (/behinder|冰蝎/.test(lower)) return 'behinder'
   if (/godzilla|哥斯拉/.test(lower)) return 'godzilla'
   if (/antsword|蚁剑/.test(lower)) return 'antSword'
-  if (lower === 'custom' || lower === 'custom-shell' || /自定义|自研/.test(raw)) return 'custom'
+  /* `other` 是工具描述里给模型的合法写法（"确实只能用其它形式时填 other"），
+     入库统一归到 custom：面板按这一个值判断"用户能不能直接用客户端连上"，
+     存一个 other 会让红标与口令复制都静默失效。 */
+  if (lower === 'custom' || lower === 'custom-shell' || lower === 'other'
+    || /自定义|自研|其它|其他/.test(raw)) return 'custom'
   throw new Error("webshell shell_type 非法：" + JSON.stringify(value)
     + '。交付要求是**冰蝎马（behinder）/ 哥斯拉马（godzilla）**（用户要能自己连上）；'
-    + '其它类型请填 custom（只作临时中转，面板会标"用户连不上"）。')
+    + '其它类型请填 custom 或 other（只作临时中转，面板会标"用户连不上"）。')
 }
 
-/** 规范化马状态（界面按 online/offline/unknown 三态显示）。 */
+/**
+ * 规范化马状态（界面按 online/offline/unknown 三态显示）。
+ * 空值 = **未探测**，落 `unknown`；只有显式声明或探测结果才能写成 online。
+ * 早先空值默认 online 会让"只是登记了一条记录"看起来像"已经实测连通"。
+ */
 export function normalizeShellStatus(value) {
   const raw = String(value === undefined || value === null ? '' : value).trim().toLowerCase()
   const aliases = { up: 'online', alive: 'online', down: 'offline', failed: 'offline', removed: 'dead' }
   const normalized = aliases[raw] || raw
-  if (normalized === '') return 'online'
+  if (normalized === '') return 'unknown'
   if (!WEBSHELL_STATUSES.includes(normalized)) {
     throw new Error("webshell status 非法：" + JSON.stringify(value) + "。合法值只有 " + WEBSHELL_STATUSES.join(" / ") + "。")
   }

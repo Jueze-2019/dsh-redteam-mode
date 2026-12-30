@@ -387,7 +387,7 @@ try {
   ok(report.stages.every((s) => s.ordinal === realOrder.indexOf(s.code) + 1),
     '报告阶段编号保留真实位置（不因过滤空阶段而重排）：'
     + report.stages.map((s) => s.ordinal + ':' + s.code).join(' '))
-  /* 四段式报告固定按「互联网 → 边界 → 内网 → 靶标」排；
+  /* 报告阶段固定按「互联网 → 边界 → 内网 → 靶标」排；
      report.stages 的 ordinal 仍是完整链表里的真实位置（上面已断言）。 */
   const sectionOrder = ['### 2.1 互联网资产权限', '### 2.2 边界突破', '### 2.3 内网资产权限']
   ok(sectionOrder.every((h, i) => report.markdown.includes(h)

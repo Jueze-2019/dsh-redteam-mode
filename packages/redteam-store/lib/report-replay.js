@@ -48,19 +48,32 @@ function parseTarget(target) {
       path, authority, ipv6: false,
     }
   }
-  /* 没写协议：host[:port]，同样要先认方括号 */
-  const bracket = /^\[([^\]]+)\](?::(\d{1,5}))?$/.exec(t)
+  /* 没写协议：host[:port][/path]，同样要先认方括号。
+     带路径的裸主机（`10.0.0.5:8080/login`、`[2001:db8::1]:8080/x`）也必须拆出
+     host / port / path：早先整段当成 host，模板填充会生成 `mysql -h 10.0.0.5:8080`
+     这种主机带端口的错误命令。 */
+  const cut = t.search(/[/?#]/)
+  const authority = cut === -1 ? t : t.slice(0, cut)
+  const tail = cut === -1 ? '' : t.slice(cut)
+  const barePath = tail.startsWith('/') ? (tail.split(/[?#]/)[0] || null) : null
+  const bracket = /^\[([^\]]+)\](?::(\d{1,5}))?$/.exec(authority)
   if (bracket !== null) {
-    return { scheme: null, host: bracket[1], port: bracket[2] === undefined ? null : Number(bracket[2]), path: null, authority: t, ipv6: true }
+    return {
+      scheme: null, host: bracket[1], port: bracket[2] === undefined ? null : Number(bracket[2]),
+      path: barePath, authority, ipv6: true,
+    }
   }
-  const bare = /^([^\s/?#:]+)(?::(\d{1,5}))?$/.exec(t)
+  const bare = /^([^\s:]+)(?::(\d{1,5}))?$/.exec(authority)
   if (bare !== null) {
-    return { scheme: null, host: bare[1], port: bare[2] === undefined ? null : Number(bare[2]), path: null, authority: t, ipv6: false }
+    return {
+      scheme: null, host: bare[1], port: bare[2] === undefined ? null : Number(bare[2]),
+      path: barePath, authority, ipv6: false,
+    }
   }
-  /* 认不出的形态（带路径的裸主机等）：只取第一段当主机，其余留给调用方 */
-  const head = /^([^\s/?#]+)/.exec(t)
+  /* 认不出的形态（例如不带方括号的裸 IPv6）：只取第一段当主机，其余留给调用方 */
+  const head = /^([^\s/?#]+)/.exec(authority)
   if (head === null) return null
-  return { scheme: null, host: head[1], port: null, path: null, authority: t, ipv6: false }
+  return { scheme: null, host: head[1], port: null, path: barePath, authority, ipv6: false }
 }
 
 /** 这条命令看起来是什么工具（用于决定能不能直接当复现命令用）。 */
@@ -142,6 +155,10 @@ function buildHttpRequest(options = {}) {
 function buildCurlCommand(options = {}) {
   const raw = String(options.tool || '').trim()
   if (commandKind(raw) === 'curl') return raw          /* 真实命令原样给出，别改 */
+  /* 单引号包裹的 shell 参数必须把内部的 ' 写成 '\''，否则 URL / Cookie 里的
+     单引号会提前闭合引号，命令断裂甚至被注入。头与 body 早先已转义，URL 与
+     Cookie 是漏掉的两处。CR/LF 一并压掉，避免把一行拆成两条命令。 */
+  const sq = (value) => String(value).replace(/[\r\n]+/g, ' ').replace(/'/g, "'\\''")
   const target = parseTarget(options.url)
   if (target === null) return null
   const scheme = target.scheme || 'http'
@@ -153,16 +170,16 @@ function buildCurlCommand(options = {}) {
   const url = scheme + '://' + hostPart + (options.path || target.path || '/')
   const parts = ['curl -i -s' + (options.insecure ? ' -k' : '') + (options.followRedirect ? ' -L' : '')]
   if (options.method && String(options.method).toUpperCase() !== 'GET') parts.push('-X ' + String(options.method).toUpperCase())
-  if (options.cookie) parts.push("-b '" + options.cookie + "'")
+  if (options.cookie) parts.push("-b '" + sq(options.cookie) + "'")
   /* 报文里带的鉴权/内容类型头要原样带上：少了 Authorization，合成出来的 curl 跑起来是 401 ——
      "等价命令"跑不通比不给命令更糟。 */
   for (const h of (options.headers || [])) {
     const line = String(h || '').trim()
     if (line === '' || /^host:/i.test(line) || /^content-length:/i.test(line)) continue
-    parts.push("-H '" + line.replace(/'/g, "'\\''") + "'")
+    parts.push("-H '" + sq(line) + "'")
   }
-  if (options.data !== undefined && options.data !== null && options.data !== '') parts.push("-d '" + String(options.data).replace(/'/g, "'\\''") + "'")
-  parts.push("'" + url + "'")
+  if (options.data !== undefined && options.data !== null && options.data !== '') parts.push("-d '" + sq(options.data) + "'")
+  parts.push("'" + sq(url) + "'")
   return parts.join(' ')
 }
 
@@ -205,7 +222,9 @@ function fillTemplate(template, values = {}) {
     if (value === undefined || value === null || String(value) === '') continue
     const needle = new RegExp(re.source, re.flags.replace('g', ''))
     if (!needle.test(cmd)) continue
-    cmd = cmd.replace(new RegExp(re.source, re.flags), String(value))
+    /* 用函数替换：字符串替换会解释 $& / $' / $` / $1，口令里的 `$` 序列会被展开，
+       生成一条与模板预期不符的命令（含 `$` 的强口令很常见）。 */
+    cmd = cmd.replace(new RegExp(re.source, re.flags), () => String(value))
     /* 记录填了什么，报告里要如实说明（模板被改过，读者需要知道哪些是补进去的） */
     filled.push(re.source.replace(/[\\<>?()/]|gi$/g, '') + ' → ' + String(value))
   }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 四段式得分报告 · 本地预览入口（兼容旧命令）
+ * 三段式得分报告 · 本地预览入口（兼容旧命令）
  *
  * 渲染逻辑已经并入 `packages/redteam-store/lib/core.js` 的 `scoreReport`：
  *   · 工具 `redteam_score_report`、控制台「报告」页、`scripts/export-engagement-report.mjs`

@@ -15,6 +15,14 @@ export const SKILL_FIXES = {}
 
 /** 统一的修复提示：只说明缺口，不提供下载/安装方式。 */
 export function fixesForIssue (issue) {
+  /* PR-03：旧版技能副本引用了已移除的工具。不是环境缺件，而是这份副本过期了：
+     说清"同步随包新版"，不引导下载/安装。 */
+  if (issue && typeof issue === 'object' && issue.kind === 'obsolete') {
+    const tool = issue.tool ? ' `' + String(issue.tool) + '`' : ''
+    const replacement = issue.replacement ? '：' + String(issue.replacement) : ''
+    return '旧版技能副本引用了已移除的工具' + tool + '——请把这份旧技能同步为随包新版'
+      + '（或删掉 `$DSH_HOME/skills/` 下的旧副本，让包内新版生效）' + replacement + '；本插件不提供下载/安装。'
+  }
   const detail = issue && typeof issue === 'object'
     ? String(issue.detail || issue.problem || issue.reason || '').trim()
     : ''

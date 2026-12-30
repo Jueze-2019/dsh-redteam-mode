@@ -36,7 +36,7 @@ $SUO5 -t "https://target.example.com/upload/x.jsp" -l 127.0.0.1:8081 -m http
 
 - `listen` 是 `127.0.0.1`/`localhost`/`::1`：可不开认证，只给本机用；
 - `listen` 是 `0.0.0.0`、VPS 地址或任何非回环地址：**必须** `--auth user:pass`，否则等于把 SOCKS5 开放给扫描器；
-- 每次演练生成随机用户名/强密码，先用 `redteam_credential_add`（secret_type=password）落库，命令里用变量，不要把明文写进 `command`/报告；
+- 每次演练生成随机用户名/强密码，先用 `redteam_credential_add`（secret_type=password，明文写 `secret_value`）落库，命令里用变量，不要把明文写进 `command`/报告；
 - 隧道登记时 `auth_mode=basic`，`auth_ref` 填凭据 ID 或 `runs/` 引用。
 
 ## 通过隧道做内网操作
