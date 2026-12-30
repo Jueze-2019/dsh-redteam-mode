@@ -2762,25 +2762,6 @@ export class RedteamStore {
       sets.push(`${key} = ?`); args.push(value)
     }
     if (sets.length === 0) throw new Error('nothing to update')
-    /* 认证字段必须成对；active 隧道不允许在缺认证的状态下继续可用。 */
-    const current = db.prepare('SELECT kind, listen, auth_mode, auth_ref, status FROM tunnel WHERE id = ?').get(tId)
-    if (current === undefined) throw new Error('tunnel not found')
-    const nextMode = patch.auth_mode !== undefined ? String(patch.auth_mode || 'none').trim().toLowerCase() : String(current.auth_mode || 'none')
-    const nextRef = patch.auth_ref !== undefined ? String(patch.auth_ref || '').trim() : String(current.auth_ref || '').trim()
-    if (TUNNEL_AUTH_MODES[nextMode] === undefined) throw new Error('auth_mode 非法：' + JSON.stringify(nextMode))
-    if (nextMode !== 'none' && nextRef === '') throw new Error('auth_mode=' + nextMode + ' 时必须提供 auth_ref')
-    if (nextMode === 'basic' || nextMode === 'token') {
-      const m = /^(?:credential:)?(\d+)$/.exec(nextRef)
-      if (m === null) throw new Error('auth_mode=' + nextMode + ' 的 auth_ref 必须是凭据 ID')
-      if (db.prepare('SELECT id FROM credential WHERE id = ?').get(Number(m[1])) === undefined) {
-        throw new Error('auth_ref 指向的凭据不存在：' + nextRef)
-      }
-    }
-    const nextStatus = patch.status !== undefined ? String(patch.status).trim() : String(current.status || 'active')
-    const nextReq = tunnelAuthRequirement(current.kind, patch.listen !== undefined ? patch.listen : current.listen)
-    if (nextStatus === 'active' && nextReq.required && nextMode !== nextReq.mode) {
-      throw new Error('这条隧道必须配置认证：kind=' + current.kind + '，auth_mode 必须是 ' + nextReq.mode + '（' + nextReq.reason + '），否则不能标记 active。')
-    }
     sets.push('updated_at = ?'); args.push(nowIso())
     const result = db.prepare(`UPDATE webshell SET ${sets.join(', ')} WHERE id = ?`).run(...args, wsId)
     if (result.changes === 0) throw new Error('webshell not found')
@@ -2900,9 +2881,33 @@ export class RedteamStore {
         }
         value = raw
       }
+      if (key === 'auth_mode') value = String(value || 'none').trim().toLowerCase()
+      if (key === 'auth_ref') {
+        const raw = value === null ? '' : String(value).trim()
+        value = raw === '' ? null : raw
+      }
       sets.push(`${key} = ?`); args.push(value)
     }
     if (sets.length === 0) throw new Error('nothing to update')
+    /* 认证字段必须成对；active 隧道不允许在缺认证的状态下继续可用。 */
+    const current = db.prepare('SELECT kind, listen, auth_mode, auth_ref, status FROM tunnel WHERE id = ?').get(tId)
+    if (current === undefined) throw new Error('tunnel not found')
+    const nextMode = patch.auth_mode !== undefined ? String(patch.auth_mode || 'none').trim().toLowerCase() : String(current.auth_mode || 'none')
+    const nextRef = patch.auth_ref !== undefined ? String(patch.auth_ref || '').trim() : String(current.auth_ref || '').trim()
+    if (TUNNEL_AUTH_MODES[nextMode] === undefined) throw new Error('auth_mode 非法：' + JSON.stringify(nextMode))
+    if (nextMode !== 'none' && nextRef === '') throw new Error('auth_mode=' + nextMode + ' 时必须提供 auth_ref')
+    if (nextMode === 'basic' || nextMode === 'token') {
+      const m = /^(?:credential:)?(\d+)$/.exec(nextRef)
+      if (m === null) throw new Error('auth_mode=' + nextMode + ' 的 auth_ref 必须是凭据 ID')
+      if (db.prepare('SELECT id FROM credential WHERE id = ?').get(Number(m[1])) === undefined) {
+        throw new Error('auth_ref 指向的凭据不存在：' + nextRef)
+      }
+    }
+    const nextStatus = patch.status !== undefined ? String(patch.status).trim() : String(current.status || 'active')
+    const nextReq = tunnelAuthRequirement(current.kind, patch.listen !== undefined ? patch.listen : current.listen)
+    if (nextStatus === 'active' && nextReq.required && nextMode !== nextReq.mode) {
+      throw new Error('这条隧道必须配置认证：kind=' + current.kind + '，auth_mode 必须是 ' + nextReq.mode + '（' + nextReq.reason + '），否则不能标记 active。')
+    }
     sets.push('updated_at = ?'); args.push(nowIso())
     const result = db.prepare(`UPDATE tunnel SET ${sets.join(', ')} WHERE id = ?`).run(...args, tId)
     if (result.changes === 0) throw new Error('tunnel not found')

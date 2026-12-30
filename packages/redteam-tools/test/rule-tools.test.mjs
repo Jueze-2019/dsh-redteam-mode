@@ -173,6 +173,23 @@ ok(cleanupDone.item.status === 'done', 'cleanup：可标记 done')
 const pivot = await call('redteam_pivot_probe', { listen: '127.0.0.1:1', targets: ['10.9.1.1:80'], timeoutMs: 1000 })
 ok(pivot.ok && pivot.reachable === 0, 'pivot_probe：隧道不可达时如实返回 0 可达')
 
+/* 回归：webshell_update 曾被误插的隧道认证校验打断（ReferenceError: tId is not defined）；
+   tunnel_update 则必须真正执行认证校验，不能被降级成无认证。 */
+const regWs = await call('redteam_webshell_add', { url: 'http://127.0.0.1:9/regression.jsp', shell_type: 'behinder', pass_key: 'reg-k' })
+ok(regWs.ok && regWs.id > 0, 'webshell_add：登记回归用 WebShell')
+const regWsUpd = await call('redteam_webshell_update', { id: regWs.id, status: 'offline', privilege: 'www-data', note: '回归更新' })
+ok(regWsUpd.ok === true && regWsUpd.updated === true, 'webshell_update：带字段更新成功（不再抛 ReferenceError: tId）')
+const regWsList = await call('redteam_webshell_list', {})
+ok(regWsList.items.some((w) => w.id === regWs.id && w.status === 'offline' && w.privilege === 'www-data' && w.note === '回归更新'),
+  'webshell_update：状态/权限/说明写回后列表可见')
+const regTunnelDown = await call('redteam_tunnel_update', { id: t2.id, auth_mode: 'none', auth_ref: '', status: 'active' })
+ok(regTunnelDown.ok === false && /必须配置认证/.test(regTunnelDown.error || ''),
+  'tunnel_update：active 的 frp 隧道被降级为无认证时拒绝')
+const regTunnelList = await call('redteam_tunnel_list', {})
+ok(regTunnelList.items.find((t) => t.id === t2.id).auth_mode === 'token', 'tunnel_update：被拒绝的降级不落库')
+const regDownOk = await call('redteam_tunnel_update', { id: t2.id, status: 'down' })
+ok(regDownOk.ok === true && regDownOk.updated === true, 'tunnel_update：合法状态更新成功')
+
 rmSync(root, { recursive: true, force: true })
 console.log(`\n通过 ${pass}/${pass + fail}`)
 process.exit(fail === 0 ? 0 : 1)
