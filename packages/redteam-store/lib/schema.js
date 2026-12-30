@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
+import { isIpv6 } from './ip-utils.js'
 
 /**
  * 事实库 schema 与增量迁移（零依赖）。
@@ -533,6 +534,19 @@ export function guessPocCategory(text) {
  * 轻量迁移：给既有库补列。先查 PRAGMA 再 ADD COLUMN，重复执行安全。
  * 只在新增列时执行，因此老靶标库不需要重建。
  */
+/** 内外网判定（SQL 片段，作用于 asset.ip）：RFC1918 私网 + 回环 + 链路本地 + CGNAT 视为内网。 */
+export const SCOPE_SQL = `CASE
+  WHEN ip LIKE '10.%' OR ip LIKE '192.168.%' OR ip LIKE '127.%' OR ip LIKE '169.254.%'
+    OR (ip LIKE '172.%' AND CAST(substr(ip, 5, instr(substr(ip, 5), '.') - 1) AS INTEGER) BETWEEN 16 AND 31)
+    OR (ip LIKE '100.%' AND CAST(substr(ip, 5, instr(substr(ip, 5), '.') - 1) AS INTEGER) BETWEEN 64 AND 127)
+  THEN 'internal' ELSE 'external' END`
+
+/** 旧攻击链 stage → 新阶段 code 的兜底映射（迁移与读取旧数据共用）。 */
+export const LEGACY_STAGE_MAP = {
+  recon: 'recon', vuln: 'internet', exploit: 'internet',
+  access: 'internal', pivot: 'boundary', data: 'internal', other: 'recon',
+}
+
 export function migrate(db) {
   const has = (table, column) => {
     try {
@@ -782,6 +796,10 @@ const TUNNEL_ENTRY_KINDS = {
 }
 export { TUNNEL_ENTRY_KINDS }
 
+/** 允许登记的隧道类型白名单；自定义类型统一填 other（不要靠任意字符串绕过认证要求）。 */
+const TUNNEL_KINDS = ['suo5', 'socks5', 'ssh-r', 'frp', 'chisel', 'other']
+export { TUNNEL_KINDS }
+
 /** 这条隧道算不算"跨越了靶标边界"。未声明（老数据/没填）返回 null，界面按"待确认"显示。 */
 export function tunnelIsLegit(entryKind) {
   const k = String(entryKind || '').trim()
@@ -820,7 +838,9 @@ export function tunnelAuthRequirement(kind, listen) {
   if (['suo5', 'chisel', 'socks5', 'other'].includes(k)) {
     return { required: true, mode: 'basic', reason: '对外监听必须加认证' }
   }
-  return { required: false, mode: 'none', reason: '未知类型，按本机通道处理' }
+  /* 未知/自定义 kind 的非回环监听按“对外监听”处理，fail closed：
+     不能靠拼一个不在名单里的 kind（如 ssh / frp-tcp / stowaway）绕过认证要求。 */
+  return { required: true, mode: 'basic', reason: '未知类型对外监听必须加认证' }
 }
 
 /** 认证状态：ok / missing / not-needed；给面板和报告统一口径。 */
@@ -828,8 +848,9 @@ export function tunnelAuthStatus(t) {
   const req = tunnelAuthRequirement(t && t.kind, t && t.listen)
   const mode = String((t && t.auth_mode) || 'none')
   const ref = String((t && t.auth_ref) || '').trim()
+  if (TUNNEL_AUTH_MODES[mode] === undefined) return 'missing'
   if (!req.required) return mode === 'none' || ref === '' ? 'not-needed' : 'ok'
-  if (mode === 'none' || ref === '') return 'missing'
+  if (mode !== req.mode || ref === '') return 'missing'
   return 'ok'
 }
 

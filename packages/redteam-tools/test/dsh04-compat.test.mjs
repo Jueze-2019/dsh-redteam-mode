@@ -38,7 +38,9 @@ let childListMode = 'descendants'
 
 const fakeSkill = {
   name: 'fake-skill',
-  description: 'fake skill for preflight test',
+  /* 预检默认只检查“红队技能”（描述以【…】开头，或位于 $DSH_HOME/skills）。
+     这个桩用【测试】标记自己属于红队技能，才能验证 scope 透传与技能检查。 */
+  description: '【测试】fake skill for preflight test',
   resourceBase: { kind: 'directory', path: '/tmp/redteam-dsh04-nonexistent' },
 }
 

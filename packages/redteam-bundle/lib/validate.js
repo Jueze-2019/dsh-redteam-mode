@@ -5,7 +5,8 @@
  * 是安全边界所在（路径穿越、非法枚举），值得单独一处、单独读、单独测。
  */
 
-import { resolve, sep } from 'node:path'
+import { existsSync, realpathSync } from 'node:fs'
+import { isAbsolute, join, resolve, sep } from 'node:path'
 
 export const WEBSHELL_TYPES = ['behinder', 'godzilla', 'antSword', 'antsword', 'custom']
 export const WEBSHELL_STATUSES = ['online', 'offline', 'dead', 'unknown']
@@ -64,4 +65,55 @@ export function assertPathWithin(target, allowedRoots) {
       + "（允许的根：" + roots.join(", ") + "）。这条记录的文件路径不在本靶标目录内，已拒绝读取。")
   }
   return abs
+}
+
+/**
+ * 源文件路径校验（读/复制入口用）：解析符号链接后再判断是否仍在允许的根目录内。
+ *
+ * `assertPathWithin` 只做词法 resolve；如果允许根里有指向外部的软链接，词法检查
+ * 会被绕过。读文件前用真实路径再校验一次，并返回真实路径供 readFile/copyFile 使用。
+ * @param target - 源文件路径（绝对路径或相对 base 的候选）。
+ * @param allowedRoots - 允许的根目录。
+ * @returns 真实绝对路径。
+ * @throws 源文件不存在或越界时抛错。
+ */
+export function assertSourceWithin(target, allowedRoots) {
+  const abs = resolve(String(target || ''))
+  let real
+  try { real = realpathSync(abs) } catch { throw new Error('source not found: ' + target) }
+  const roots = (allowedRoots || []).filter((r) => typeof r === 'string' && r !== '')
+    .map((r) => { try { return realpathSync(r) } catch { return resolve(r) } })
+  return assertPathWithin(real, roots)
+}
+
+/**
+ * 把用户/模型传来的源文件路径解析成实际存在的安全路径。
+ *
+ * 相对路径先尝试相对 `baseDir`（保持既有语义：截图/攻击文件相对靶标目录、POC 相对 pocs/），
+ * 找不到再尝试相对各额外允许根（例如当前会话工作目录）；绝对路径只接受允许根内的文件。
+ * @param givenPath - 原始路径。
+ * @param baseDir - 默认相对根。
+ * @param extraRoots - 额外允许的根（会话工作目录等）。
+ * @returns 真实绝对路径。
+ */
+export function resolveExistingSource(givenPath, baseDir, extraRoots = []) {
+  const raw = String(givenPath || '').trim()
+  if (raw === '') throw new Error('source path required')
+  const roots = [baseDir, ...(Array.isArray(extraRoots) ? extraRoots : [])]
+    .filter((r) => typeof r === 'string' && r !== '')
+  const dirs = []
+  const seenDirs = new Set()
+  for (const r of roots) {
+    const abs = resolve(r)
+    if (seenDirs.has(abs)) continue
+    seenDirs.add(abs)
+    dirs.push(abs)
+  }
+  const candidates = isAbsolute(raw) ? [raw] : dirs.map((d) => join(d, raw))
+  for (const candidate of candidates) {
+    if (!existsSync(candidate)) continue
+    return assertSourceWithin(candidate, dirs)
+  }
+  throw new Error('source not found: ' + raw
+    + '（只允许靶标目录、pocs/ 或当前会话工作目录内的文件；可改用 data_base64/content）')
 }

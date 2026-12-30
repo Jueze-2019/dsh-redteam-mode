@@ -33,9 +33,11 @@ import {
   POC_CATEGORIES, pocCategoryName, guessPocCategory,
   migrate, migrateKnowledge,
   TUNNEL_AUTH_MODES, tunnelAuthRequirement, tunnelAuthStatus,
+  TUNNEL_KINDS, SCOPE_SQL, LEGACY_STAGE_MAP,
 } from './schema.js'
 import {
   WEBSHELL_TYPES, WEBSHELL_STATUSES, normalizeShellType, normalizeShellStatus, assertPathWithin,
+  resolveExistingSource,
 } from './validate.js'
 import {
   TUNNEL_ENTRY_KINDS, tunnelIsLegit, ACCOUNT_POINT_CODES, SERVICE_CAPPED_POINT_CODES,
@@ -57,6 +59,7 @@ export {
   WEBSHELL_TYPES, WEBSHELL_STATUSES, normalizeShellType, normalizeShellStatus, assertPathWithin,
   TUNNEL_ENTRY_KINDS, tunnelIsLegit, ACCOUNT_POINT_CODES, SERVICE_CAPPED_POINT_CODES,
   TUNNEL_AUTH_MODES, tunnelAuthRequirement, tunnelAuthStatus,
+  TUNNEL_KINDS, LEGACY_STAGE_MAP,
   parseTargetPort, scoreServiceKey, serviceLabel, applyScoreCaps, scoreCapReasonText,
   serviceCapReason, evaluateScoreBoard, loadScoreMeta, loadAssetNames, hitPointsOf,
   scoreMultiplierOf, SENSITIVE_DATA_MIN_ROWS, parseRowCount, formatRows,
@@ -146,17 +149,6 @@ function normGained(value) {
   const out = parts.map((x) => String(x).trim()).filter(Boolean)
   return out.length > 0 ? out.join('、') : null
 }
-
-/**
- * 内外网判定（SQL 片段，作用于 asset.ip）：
- * RFC1918 私网 + 回环 + 链路本地 + CGNAT 视为内网，其余为外网。
- */
-const SCOPE_SQL = `CASE
-  WHEN ip LIKE '10.%' OR ip LIKE '192.168.%' OR ip LIKE '127.%' OR ip LIKE '169.254.%'
-    OR (ip LIKE '172.%' AND CAST(substr(ip, 5, instr(substr(ip, 5), '.') - 1) AS INTEGER) BETWEEN 16 AND 31)
-    OR (ip LIKE '100.%' AND CAST(substr(ip, 5, instr(substr(ip, 5), '.') - 1) AS INTEGER) BETWEEN 64 AND 127)
-  THEN 'internal' ELSE 'external' END`
-
 
 /* ------------------------------------------------------------------ 元数据 */
 
@@ -339,12 +331,6 @@ export function scoreStageOf(hit, assetScope) {
   return 'internet'
 }
 
-/** 旧攻击链 stage → 新阶段 code 的兜底映射。 */
-export const LEGACY_STAGE_MAP = {
-  recon: 'recon', vuln: 'internet', exploit: 'internet',
-  access: 'internal', pivot: 'boundary', data: 'internal', other: 'recon',
-}
-
 /**
  * 攻击链步骤允许的作战阶段 code —— 只有这 4 个会被攻击链页面分桶。
  * 靶标系统不再单独计分，也不再作为阶段：进入内网后按内网资产权限累计。
@@ -352,6 +338,9 @@ export const LEGACY_STAGE_MAP = {
  * 并退回按 stage 兜底，步骤就不落在任何阶段，所以服务端显式校验并回告警。
  */
 export const VALID_STAGE_CODES = ['recon', 'internet', 'boundary', 'internal']
+
+/** 隧道状态白名单：新增与更新共用同一份，避免两处口径漂移。 */
+const TUNNEL_STATUSES = ['active', 'down', 'closed', 'unknown']
 
 /* ------------------------------------------------------------------ 提示词版本 */
 
@@ -2331,6 +2320,12 @@ export class RedteamStore {
         + '旧 code（web-account-*、webshell、rce、server-shell、db-access、sensitive-data、boundary、internal-pivot、core-system 等）已作废。'
         + '请先用 redteam_score_list 读实际 code，或用 point_id / point_name 指定。')
     }
+    /* 显式 point_id 可能不存在：不校验会写入孤儿命中（面板/报告都查不到它，却返回 counted:true）。
+       先确认得分点存在，再继续后面的分值上限/门禁校验。 */
+    const pointMeta = db.prepare('SELECT points, cap, code, name FROM score_point WHERE id = ?').get(pointId)
+    if (pointMeta === undefined) {
+      throw new Error('score point not found：point_id=' + pointId + ' 不存在。请先用 redteam_score_list 核对得分点 id。')
+    }
     const evidence = String(hit.evidence || '').trim()
     if (evidence === '') throw new Error('score hit evidence required：得分必须写明证据（账号/回显/数据量/路径）')
     /* 自己注册/自建的账号：允许记录（留过程），但不计分 */
@@ -2345,7 +2340,6 @@ export class RedteamStore {
        上限取「该条规则上限」与「默认分值的 100 倍」中的较大者：
        前者保证一条命中不可能单独突破整条规则的天花板，
        后者给默认分值很小的条目（如 5 分/台的终端）留出合理的档位空间。 */
-    const pointMeta = db.prepare('SELECT points, cap, code, name FROM score_point WHERE id = ?').get(pointId) || {}
     const pointsMax = Math.max(Number(pointMeta.cap) || 0, (Number(pointMeta.points) || 0) * 100, 1000)
     let hitPoints = null
     if (hit.points !== undefined && hit.points !== null && hit.points !== '') {
@@ -2791,7 +2785,15 @@ export class RedteamStore {
         + '留空会被当作"待确认"、不计入边界突破。')
     }
     const kind = String(t.kind || 'socks5').trim().toLowerCase()
+    if (!TUNNEL_KINDS.includes(kind)) {
+      throw new Error('tunnel kind 非法：' + JSON.stringify(t.kind) + '。合法值只有 '
+        + TUNNEL_KINDS.join(' / ') + '；自定义类型请填 other。')
+    }
     const listen = String(t.listen || '').trim()
+    const status = String(t.status === undefined || t.status === null || t.status === '' ? 'active' : t.status).trim()
+    if (!TUNNEL_STATUSES.includes(status)) {
+      throw new Error('tunnel status 非法：' + JSON.stringify(t.status) + '。合法值只有 ' + TUNNEL_STATUSES.join(' / ') + '。')
+    }
     const authMode = String(t.auth_mode || 'none').trim().toLowerCase()
     const authRef = String(t.auth_ref || '').trim()
     if (TUNNEL_AUTH_MODES[authMode] === undefined) {
@@ -2819,7 +2821,7 @@ export class RedteamStore {
       status, pid, command, note, found_by_agent, created_at, updated_at, agent) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(t.asset_id ?? null, t.webshell_id ?? null, kind, listen, t.entry ?? null,
         t.reach ?? null, rawEntryKind === '' ? null : rawEntryKind, authMode, authRef || null,
-        t.status ?? 'active', t.pid ?? null, t.command ?? null, t.note ?? null,
+        status, t.pid ?? null, t.command ?? null, t.note ?? null,
         t.found_by_agent ?? null, ts, ts, t.agent ?? null)
     if (t.asset_id !== undefined && t.asset_id !== null) {
       this.#observe(db, 'asset', t.asset_id, 'tunnel', `${t.kind || 'socks5'} ${t.listen || ''}`.trim(), 'active', 'exploit', null)
@@ -2862,7 +2864,6 @@ export class RedteamStore {
     const args = []
     /* update 路径此前**完全不校验** entry_kind / status：新增时被规范化成 NULL，
        更新时却能直接写任意字符串进库，把 legit 判定彻底绕过。这里与新增路径对齐。 */
-    const TUNNEL_STATUSES = ['active', 'down', 'closed', 'unknown']
     for (const key of fields) {
       if (patch[key] === undefined) continue
       let value = patch[key]
@@ -3152,7 +3153,7 @@ export class RedteamStore {
       LEFT JOIN score_point p ON p.id = h.point_id
       LEFT JOIN asset a ON a.id = h.asset_id
       LEFT JOIN vuln v ON v.id = h.vuln_id
-      ORDER BY h.recorded_at, h.id LIMIT ?`).all(limit)
+      ORDER BY h.recorded_at, h.id`).all()
 
     /* 计分口径：同类得分不设上限，命中即累加（自建账号已在上面整条剔除） */
     const perPoint = new Map()
@@ -3832,13 +3833,13 @@ export class RedteamStore {
         ordinal: st.ordinal, points: pts, cumulative: cumulative, items: sItems }
     }).filter((st) => st.items.length > 0)
 
-    /* ── 默认交付格式：四段式（资产证明 / 得分汇总 / 凭据汇总 / 得分点复现）──────
+    /* ── 默认交付格式：三段式（资产归属证明 / 得分汇总 / 得分点复现）──────
        旧版长报告保留为 layout:'legacy'，只用于回归测试与需要旧版式的场景。 */
     const targetName = (meta && meta.target_name) || id
     if (layout === 'simple') {
-      const report = buildReportV2(this, id, ordered, stages, summary, targetName)
+      const report = buildReportV2(this, id, ordered, stages, summary, targetName, options)
       return {
-        items: items2, stages, summary, report,
+        items: items2.slice(0, limit), stages, summary, report,
         markdown: renderTemplateReport(report, options),
         target: targetName, layout: 'simple',
       }
@@ -4275,7 +4276,7 @@ export class RedteamStore {
       }
       md.push('')
     }
-    return { items: items2, stages, summary, markdown: md.join('\n'), target: targetName }
+    return { items: items2.slice(0, limit), stages, summary, markdown: md.join('\n'), target: targetName }
   }
 
   /**
@@ -4284,7 +4285,6 @@ export class RedteamStore {
    */
   scoreChain(id, f = {}) {
     const db = this.db(id)
-    const limit = Math.min(Number(f.limit) || 500, 2000)
     const items = db.prepare(`SELECT h.id, h.point_id, h.asset_id, h.vuln_id, h.step_id, h.target,
         h.evidence, h.note, h.self_created, h.port, h.recorded_by, h.recorded_at,
         p.code, p.name AS point_name, p.category, p.points AS point_default, p.points, p.enabled, h.points AS hit_points, h.multiplier, h.stage_code,
@@ -4293,7 +4293,7 @@ export class RedteamStore {
       LEFT JOIN score_point p ON p.id = h.point_id
       LEFT JOIN asset a ON a.id = h.asset_id
       LEFT JOIN vuln v ON v.id = h.vuln_id
-      ORDER BY h.recorded_at, h.id LIMIT ?`).all(limit)
+      ORDER BY h.recorded_at, h.id`).all()
     /* 每一步"靠什么动作拿到的"：① 显式关联的步骤 ② 同一资产上时间最近的步骤（标注为推断） */
     const stepById = new Map(db.prepare('SELECT id, seq, stage, title, detail, asset_id, point_id, recorded_at FROM attack_step').all().map((x) => [x.id, x]))
     const stepsByAsset = new Map()
@@ -4863,8 +4863,7 @@ export class RedteamStore {
     if (typeof shot.data_base64 === 'string' && shot.data_base64.trim() !== '') {
       buf = Buffer.from(shot.data_base64.replace(/^data:[^,]+,/, ''), 'base64')
     } else if (typeof shot.path === 'string' && shot.path.trim() !== '') {
-      const src = isAbsolute(shot.path) ? shot.path : join(this.dirOf(id), shot.path)
-      if (!existsSync(src)) throw new Error('shot source not found: ' + shot.path)
+      const src = resolveExistingSource(shot.path, this.dirOf(id), shot.source_roots)
       buf = readFileSync(src)
     } else {
       throw new Error('shot path or data_base64 required')
@@ -5036,8 +5035,8 @@ export class RedteamStore {
     if (typeof f.content === 'string' && f.content.length > 0) {
       writeFileSync(filePath, f.content, 'utf8')
     } else if (typeof f.path === 'string' && f.path.length > 0) {
-      const src = isAbsolute(f.path) ? f.path : join(this.dirOf(id), f.path)
-      if (!existsSync(src)) throw new Error('source path not found: ' + f.path)
+      const src = resolveExistingSource(f.path, this.dirOf(id),
+        [...(Array.isArray(f.source_roots) ? f.source_roots : []), this.pocsDirOf()])
       copyFileSync(src, filePath)
     } else {
       throw new Error('attack file content or path required')
@@ -5226,8 +5225,7 @@ export class RedteamStore {
     /* 正文：优先用传入 content，其次从 path 读；两者都没有则只登记元数据 */
     let content = typeof p.content === 'string' ? p.content : ''
     if (content === '' && typeof p.path === 'string' && p.path.length > 0) {
-      const src = isAbsolute(p.path) ? p.path : join(this.pocsDirOf(), p.path)
-      if (!existsSync(src)) throw new Error('poc content or existing path required: ' + p.path)
+      const src = resolveExistingSource(p.path, this.pocsDirOf(), p.source_roots)
       content = readFileSync(src, 'utf8')
     }
     let filePath = null
@@ -5986,7 +5984,7 @@ export class RedteamStore {
 
 }
 
-/* ------------------------------------------------------------------ 四段式得分报告
+/* ------------------------------------------------------------------ 三段式得分报告
  *
  * 交付口径（2026-10-18 定稿）：
  *   一、靶标单位资产证明
@@ -6460,10 +6458,14 @@ function rpReportStageOf(x) {
   return REPORT_STAGES.some(([k]) => k === c) ? c : 'internet'
 }
 
-function rpReportCredentialText(x) {
+function rpReportCredentialText(x, showSecrets = true) {
   const list = (x.credentials || []).filter((c) => c && (c.username || c.secret_value))
   if (list.length === 0) return '—'
-  return list.slice(0, 3).map((c) => String(c.username || '—') + '/' + String(c.secret_value === null || c.secret_value === undefined ? '' : c.secret_value)).join('；')
+  return list.slice(0, 3).map((c) => {
+    const secret = c.secret_value === null || c.secret_value === undefined ? '' : String(c.secret_value)
+    const shown = showSecrets ? secret : (secret === '' ? '' : '••••')
+    return String(c.username || '—') + '/' + shown
+  }).join('；')
 }
 
 function rpReportUrlOf(x) {
@@ -6536,7 +6538,22 @@ function rpReportEntryOf(x) {
   return '未登记互联网入口'
 }
 
-function buildReportV2(store, id, items, stages, summary, targetName) {
+function buildReportV2(store, id, items, stages, summary, targetName, options = {}) {
+  const showSecrets = options.secrets !== false
+  /* secrets:false 时连 report 模型里的 credentials 也脱敏：
+     否则 markdown 里遮住了，但调用方拿到返回的 report/items 对象仍能读到明文。 */
+  if (!showSecrets) {
+    const maskCred = (c) => (c && c.secret_value ? Object.assign({}, c, { secret_value: '••••' }) : c)
+    const maskShell = (w) => (w && w.pass_key ? Object.assign({}, w, { pass_key: '••••' }) : w)
+    for (const x of items) {
+      if (Array.isArray(x.credentials)) x.credentials = x.credentials.map(maskCred)
+      /* 条目 trace 里还嵌着凭据与 WebShell 口令（markdown 会脱敏，模型也要脱敏） */
+      if (x.trace && typeof x.trace === 'object') {
+        if (Array.isArray(x.trace.credentials)) x.trace.credentials = x.trace.credentials.map(maskCred)
+        if (Array.isArray(x.trace.webshells)) x.trace.webshells = x.trace.webshells.map(maskShell)
+      }
+    }
+  }
   const assets = (store.listAssets(id, { limit: 2000 }).items || [])
   const assetById = new Map(assets.map((a) => [Number(a.id), a]))
   const assetByHost = new Map()
@@ -6592,7 +6609,7 @@ function buildReportV2(store, id, items, stages, summary, targetName) {
   const rows = (code) => (stageItems[code] || []).map((x, i) => ({
     seq: i + 1, id: x.id, point_name: x.point_name, points: x.points, counted: x.counted,
     url: rpReportUrlOf(x), asset: x.asset_ip || x._reportAsset.ip || x.target || '—',
-    credential: rpReportCredentialText(x),
+    credential: rpReportCredentialText(x, showSecrets),
     entry: rpReportEntryOf(x),
     target: x.target || '', code: x.code, stage_code: code,
   }))

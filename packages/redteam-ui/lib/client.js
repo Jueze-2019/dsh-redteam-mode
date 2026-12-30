@@ -4456,7 +4456,9 @@ window.__ModuleLoader__.load({
       ))
       ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register(
         { name: 'conversation.session.header.utilities', id: 'redteam-header-toggle', order: 50, label: 'RedTeam' },
-        () => h(HeaderButton),
+        /* DSH 0.4 的槽位会注入 session 标准 props（sessionId / useSessions 等）；
+           必须原样透传给 HeaderButton，否则会话跟随拿不到当前 sessionId（恒为 null）。 */
+        (props) => h(HeaderButton, props),
       ))
     }
 

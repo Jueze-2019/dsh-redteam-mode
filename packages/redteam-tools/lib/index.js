@@ -16,7 +16,9 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { existsSync } from 'node:fs'
 import { createConnection } from 'node:net'
-import { ROLE_TITLES, PLANNER_ROLE, ROLE_ORDER, scoreStageOf } from '../../redteam-store/lib/core.js'
+import { homedir } from 'node:os'
+import { resolve, sep } from 'node:path'
+import { ROLE_TITLES, PLANNER_ROLE, ROLE_ORDER, scoreStageOf, tunnelIsLegit } from '../../redteam-store/lib/core.js'
 import { maxAgentsOf, DEFAULT_MAX_AGENTS, MAX_AGENTS_LIMIT } from '../../redteam-store/lib/settings.js'
 /* 技能可用性判定只有一份实现：面板的「技能库」页签与这里共用（见该文件头注释） */
 import { checkSkill, summarizeSkills, expandSkillPath } from '../../redteam-store/lib/skill-availability.js'
@@ -34,16 +36,24 @@ const bindings = new Map()
 const reservations = new Map()
 
 /**
+ * 已启动的子会话跟踪：根会话 id → Map(childId → { worker, at })。
+ *
+ * `subagent/start` 时记下；执行角色（redteam-worker*）启动即消耗一条 pending 预留，
+ * 避免"registry running + 预留"把同一个智能体算两次；结束时按记录清理，不误伤
+ * 非执行角色子会话（如 subagent_fork 产生的子会话）的预留。
+ */
+const startedChildren = new Map()
+
+/**
  * 并发上限：同一靶标（根会话）同时最多几个执行智能体。
  *
  * **每次调用现读**（不在模块加载时定死）：用户在控制台「智能体」页改完立即生效，
  * 不必重启 dsh web。生效顺序见 `settings.js`：settings.json → `REDTEAM_MAX_AGENTS` → 默认 3。
  * @returns 当前生效的整数上限。
  */
-function maxAgentsNow() {
-  const root = (() => {
-    try { return ctx.redteam.root } catch { return undefined }
-  })()
+function maxAgentsNow(ctx) {
+  let root
+  try { root = ctx && ctx.redteam !== undefined ? ctx.redteam.root : undefined } catch { root = undefined }
   return maxAgentsOf(root, process.env)
 }
 
@@ -66,6 +76,43 @@ function sessionInfoOf(exec) {
 /** 会话 id（兼容旧调用点）。 */
 function sessionOf(exec) {
   return sessionInfoOf(exec).id
+}
+
+/**
+ * 文件型工具允许的“会话工作目录”根（截图/POC/攻击文件的源路径）。
+ *
+ * 只接受会话实际工作目录（workingDirectory.get / header.cwd），
+ * 并且**不把整个 HOME 放行** —— DSH 在用户主目录启动且会话没有项目目录时，
+ * 默认目录就是 HOME，放行它等于允许读 ~/.ssh / ~/.dsh 下的任意文件。
+ */
+function sourceRootsOf(ctx, exec) {
+  const session = exec && exec.agent && exec.agent.session
+  if (session === undefined || session === null) return []
+  const candidates = []
+  try {
+    const wd = ctx.get('workingDirectory')
+    if (wd !== undefined && wd !== null && typeof wd.get === 'function') {
+      const cwd = wd.get(session)
+      if (typeof cwd === 'string' && cwd.trim() !== '') candidates.push(cwd.trim())
+    }
+  } catch { /* 回退 header.cwd */ }
+  try {
+    const cwd = session.header && session.header.cwd
+    if (typeof cwd === 'string' && cwd.trim() !== '') candidates.push(cwd.trim())
+  } catch { /* ignore */ }
+  const home = resolve(homedir())
+  const dshHome = resolve(process.env.DSH_HOME || resolve(home, '.dsh'))
+  /* 连 home / $DSH_HOME 的祖先目录也不能当工作目录根（例如 /home 会覆盖 ~/.ssh） */
+  const forbidden = (abs) => abs === resolve('/') || abs === home || abs === dshHome
+    || home.startsWith(abs + sep) || dshHome.startsWith(abs + sep)
+  const out = []
+  for (const c of candidates) {
+    try {
+      const abs = resolve(c)
+      if (!forbidden(abs) && out.indexOf(abs) === -1) out.push(abs)
+    } catch { /* ignore */ }
+  }
+  return out
 }
 
 /**
@@ -327,15 +374,82 @@ function addReservation(rootId, key) {
   reservations.get(rootId).set(key, Date.now())
 }
 
+/**
+ * 删除一条预留。
+ * - 指定 key：删这一条；
+ * - 省略 key：**只删最早的一条**（文档承诺"释放最早的一个预留"；不能把整个根会话的预留清空）。
+ * @returns 是否真的删掉了一条。
+ */
 function dropReservation(rootId, key) {
   const map = reservations.get(rootId)
   if (map === undefined) return false
+  let removed = false
   if (key === undefined) {
-    const n = map.size
-    reservations.delete(rootId)
-    return n > 0
+    let oldestKey
+    let oldestAt = Number.POSITIVE_INFINITY
+    for (const [k, at] of map) { if (at < oldestAt) { oldestAt = at; oldestKey = k } }
+    if (oldestKey !== undefined) removed = map.delete(oldestKey)
+  } else {
+    removed = map.delete(key)
   }
-  return map.delete(key)
+  if (map.size === 0) reservations.delete(rootId)
+  return removed
+}
+
+/** 记下已启动的子会话（供 subagent/end 判断是否已经消耗过预留）。 */
+function recordStartedChild(rootId, childId, worker) {
+  const map = startedChildren.get(rootId) || new Map()
+  startedChildren.set(rootId, map)
+  if (map.has(childId)) return false
+  map.set(childId, { worker, at: Date.now() })
+  return true
+}
+
+/** 取出并删除已启动子会话记录；没有记录返回 undefined。 */
+function takeStartedChild(rootId, childId) {
+  const map = startedChildren.get(rootId)
+  if (map === undefined) return undefined
+  const rec = map.get(childId)
+  if (rec === undefined) return undefined
+  map.delete(childId)
+  if (map.size === 0) startedChildren.delete(rootId)
+  return rec
+}
+
+/**
+ * 读取子会话的 agentPreset：spawn 的执行角色是 `redteam-worker*`；
+ * fork 继承父预设（主会话为 `redteam`）。取不到时返回空串（按未知处理）。
+ */
+function childPresetOf(ctx, childId) {
+  const id = String(childId)
+  try {
+    const agents = ctx.get('agents')
+    if (agents !== undefined && agents !== null && typeof agents.get === 'function') {
+      const agent = agents.get(id)
+      const p = agent && agent.session && agent.session.header ? agent.session.header.agentPreset : undefined
+      if (typeof p === 'string' && p !== '') return p
+    }
+  } catch { /* 继续试 sessions 注册表 */ }
+  try {
+    const sessions = ctx.get('sessions')
+    if (sessions !== undefined && sessions !== null) {
+      let node
+      if (typeof sessions.get === 'function') node = sessions.get(id)
+      if (node === undefined && typeof sessions.list === 'function') {
+        const list = sessions.list()
+        if (Array.isArray(list)) node = list.find((x) => x && String(x.id) === id)
+      }
+      const p = node && node.header ? node.header.agentPreset : undefined
+      if (typeof p === 'string' && p !== '') return p
+    }
+  } catch { /* 取不到按未知处理 */ }
+  return ''
+}
+
+/** 只有执行角色（redteam-worker*）才占并发名额；未知预设按 worker 处理（兼容旧版无 preset 字段）。 */
+function isWorkerPreset(preset) {
+  const p = String(preset || '')
+  return p === '' || /^redteam-worker/.test(p)
 }
 
 /**
@@ -415,6 +529,10 @@ function socks5Probe(listen, target, timeoutMs = 6000) {
     socket.setTimeout(Math.min(Math.max(Number(timeoutMs) || 6000, 1000), 20000))
     socket.on('timeout', () => finish(false, 'timeout'))
     socket.on('error', (e) => finish(false, String((e && e.code) || (e && e.message) || e)))
+    /* 对端 accept 后直接断开（不发任何数据）时，timeout 不会再触发：
+       必须监听 end/close，否则 Promise 永久 pending，探针工具挂死。 */
+    socket.on('end', () => finish(false, 'connection closed before SOCKS5 reply'))
+    socket.on('close', () => finish(false, 'connection closed'))
     socket.on('connect', () => socket.write(Buffer.from([5, 1, 0])))
     socket.on('data', (buf) => {
       if (stage === 'greeting') {
@@ -478,6 +596,13 @@ function assertBoundaryGate(args, code, store, id) {
     if (tunnel === undefined) throw new Error('boundary.tunnel_id 不存在：先 redteam_tunnel_add 并实测隧道，再记 boundary-*。')
     if (!String(tunnel.reach || '').trim()) throw new Error('boundary.tunnel_id 没有 reach：隧道还没证明能访问内网，不能记边界突破。')
     if (/self-only/i.test(String(tunnel.entry_kind || ''))) throw new Error('boundary.tunnel_id 是 self-only（自己在 VPS 上开的代理），不算目标侧隧道。')
+    /* 文档红线：entry_kind 未声明（legit=null，待确认）或隧道已失效（非 active）都不算突破凭证。 */
+    if (tunnelIsLegit(tunnel.entry_kind) !== true) {
+      throw new Error('boundary.tunnel_id 的隧道尚未声明目标侧 entry_kind（legit=null，待确认不算突破凭证）：先用 redteam_tunnel_update 补 target-outbound / target-http / target-agent。')
+    }
+    if (String(tunnel.status || '') !== 'active') {
+      throw new Error('boundary.tunnel_id 的隧道当前不是 active（status=' + String(tunnel.status || '') + '）：先 redteam_session_check 实测隧道可用，再记边界突破。')
+    }
   }
 }
 
@@ -490,6 +615,24 @@ function hostOfTarget(value) {
     .split('/')[0]
     .split('?')[0]
     .toLowerCase()
+}
+
+/** 把 host[:port] / [v6]:port 拆成 { host, port }；没有端口时 port 为空串。 */
+function splitHostPort(value) {
+  const hostport = hostOfTarget(value)
+  if (hostport === '') return { host: '', port: '' }
+  if (hostport.startsWith('[')) {
+    const end = hostport.indexOf(']')
+    if (end !== -1) {
+      const rest = hostport.slice(end + 1)
+      const m = /^:(\d+)$/.exec(rest)
+      return { host: hostport.slice(0, end + 1), port: m === null ? '' : m[1] }
+    }
+    return { host: hostport, port: '' }
+  }
+  const m = /^(.*):(\d+)$/.exec(hostport)
+  if (m !== null) return { host: m[1], port: m[2] }
+  return { host: hostport, port: '' }
 }
 
 function assertAccountAccess(store, id, args, code) {
@@ -507,11 +650,45 @@ function assertAccountAccess(store, id, args, code) {
   if (/webshell|rce|reverse|shell/i.test(String(access.method || ''))) {
     throw new Error('access_id 对应的是 WebShell/RCE 会话，不是账号登录：账号类得分请记录实际登录（method=web/ssh/rdp/db 等）。')
   }
-  const targetHost = hostOfTarget(args.target)
-  const accessHost = hostOfTarget(access.host)
-  if (targetHost !== '' && accessHost !== '' && targetHost !== accessHost) {
+  /* host 比较忽略端口差异：access.host 常常只记主机（10.9.8.1），
+     而 target 会带端口（http://10.9.8.1:8080/admin）；只有双方都明确写了端口且不同才判不一致。 */
+  const targetAddr = splitHostPort(args.target)
+  const accessAddr = splitHostPort(access.host)
+  if (targetAddr.host !== '' && accessAddr.host !== '' && targetAddr.host !== accessAddr.host) {
     throw new Error('access_id 的登录目标与 target 不一致：access.host=' + access.host + '，target=' + args.target + '。')
   }
+  if (targetAddr.port !== '' && accessAddr.port !== '' && targetAddr.port !== accessAddr.port) {
+    throw new Error('access_id 的登录端口与 target 不一致：access.host=' + access.host + '，target=' + args.target + '。')
+  }
+}
+
+/**
+ * 按 store.addScoreHit 的同一优先级解析得分点：
+ * `point_id`（显式优先，不回落）→ `code` → `point_name`。
+ *
+ * 门槛校验与落库必须针对同一条得分点，否则同时传冲突的 code 与 point_id
+ * 就能“校验 A、落库 B”，绕过账号登录 / 边界四问门槛。
+ */
+function resolveScorePoint(store, id, args) {
+  const rows = store.listScorePoints(id).items || []
+  if (args.point_id !== undefined && args.point_id !== null) {
+    const wanted = Number(args.point_id)
+    if (!Number.isFinite(wanted)) {
+      throw new Error('point_id 非法：' + JSON.stringify(args.point_id) + '，应为数字形式的得分点 id。')
+    }
+    const byId = rows.find((p) => Number(p.id) === wanted)
+    if (byId === undefined) {
+      throw new Error('score point not found：point_id=' + args.point_id + ' 不存在，请先用 redteam_score_list 核对得分点 id。')
+    }
+    return byId
+  }
+  let point
+  if (args.code) point = rows.find((p) => String(p.code) === String(args.code))
+  if (point === undefined && args.point_name) point = rows.find((p) => String(p.name) === String(args.point_name))
+  if (point === undefined) {
+    throw new Error('score point not found：请用 redteam_score_list 读实际 point_id / code，或按 point_name 指定得分点。')
+  }
+  return point
 }
 
 /** 写库工具共用的 agent 参数（角色 code 白名单提示写进 description）。 */
@@ -621,12 +798,28 @@ export function apply(ctx, config = {}) {
   }
   const store = ctx.redteam
 
-  /* ── 子智能体结束时自动释放并发名额（不依赖模型记得调 release）──────────── */
+  /* ── 子智能体启动/结束自动维护并发名额（不依赖模型记得调 release）────────── */
   try {
+    /* 生命周期事件只带 info（DSH 0.4：info.parentSessionId / info.id）；
+       旧版若把 parent 作为第二参数传进来则作为兜底。 */
+    ctx.on('subagent/start', (info, parent) => {
+      const parentSession = parent && parent.session
+      const parentSessionId = info && info.parentSessionId !== undefined && info.parentSessionId !== null
+        ? String(info.parentSessionId)
+        : (parentSession && parentSession.id !== undefined ? String(parentSession.id) : undefined)
+      if (parentSessionId === undefined || parentSessionId === '') return
+      const rootId = rootSessionIdOf(ctx, parentSessionId)
+      const childId = info && info.id !== undefined ? String(info.id) : undefined
+      if (rootId === undefined || childId === undefined) return
+      const worker = isWorkerPreset(childPresetOf(ctx, childId))
+      /* 同 childId 重复 start（恢复/resume 场景）不重复消耗预留 */
+      if (!recordStartedChild(rootId, childId, worker)) return
+      /* 执行角色启动 → 把它启动前 acquire 的那条预留转成“已在跑”，避免 running+预留双算。
+         非执行角色（fork 等）不占并发名额，不动预留。 */
+      if (worker) dropReservation(rootId, undefined)
+    })
     ctx.on('subagent/end', (info, parent) => {
       const parentSession = parent && parent.session
-      /* DSH 0.2.1-rc.2 起子代理生命周期事件只把 info 交给监听器，parent 不在第二参数里；
-         info.parentSessionId 才是直接创建者。旧版本若把 parent 传进来则作为兜底。 */
       const parentSessionId = info && info.parentSessionId !== undefined && info.parentSessionId !== null
         ? String(info.parentSessionId)
         : (parentSession && parentSession.id !== undefined ? String(parentSession.id) : undefined)
@@ -634,14 +827,12 @@ export function apply(ctx, config = {}) {
       const rootId = rootSessionIdOf(ctx, parentSessionId)
       const childId = info && info.id !== undefined ? String(info.id) : undefined
       if (rootId === undefined) return
-      if (childId !== undefined && dropReservation(rootId, childId)) return
-      /* 注册表里的键可能与 runId 不同：按时间兜底清掉最早的一个预留 */
-      const map = reservations.get(rootId)
-      if (map === undefined || map.size === 0) return
-      let oldestKey
-      let oldestAt = Number.POSITIVE_INFINITY
-      for (const [key, at] of map) { if (at < oldestAt) { oldestAt = at; oldestKey = key } }
-      if (oldestKey !== undefined) map.delete(oldestKey)
+      if (childId !== undefined) {
+        const started = takeStartedChild(rootId, childId)
+        if (started !== undefined) return /* start 已处理过预留消费；这里只清跟踪记录 */
+      }
+      /* 没有 start 记录的旧版/手工触发：按时间兜底清掉最早的一个预留 */
+      dropReservation(rootId, undefined)
     })
   } catch { /* 事件不可用时只影响自动释放，手动 release 仍然可用 */ }
 
@@ -767,7 +958,30 @@ export function apply(ctx, config = {}) {
         return JSON.stringify({ ok: false, error: '读取技能目录失败：' + (error && error.message ? error.message : String(error)) }, null, 2)
       }
       const only = splitList(args.include)
-      const wanted = summaries.filter((s) => only.length === 0 || only.includes(s.name))
+      const unknownIncludes = only.filter((n) => !summaries.some((s) => s.name === n))
+      /* 省略 include 时只检查“红队技能”：描述以【…】开头，或来自 $DSH_HOME/skills /
+         redteamMode.paths.skills。否则机器上任何一个无关技能坏掉（例如文档/office 技能）
+         都会把预检判成环境未就绪，OK 一直为 false。显式 include 则按名字精确检查。 */
+      const dshSkillsRoot = resolve(expandSkillPath('$DSH_HOME/skills'))
+      let modeSkillsRoot = ''
+      try {
+        const mode = ctx.get('redteamMode')
+        if (mode && mode.paths && typeof mode.paths.skills === 'string' && mode.paths.skills !== '') {
+          modeSkillsRoot = resolve(expandSkillPath(mode.paths.skills))
+        }
+      } catch { /* 可选服务，取不到就按描述过滤 */ }
+      const isRedteamSkill = (s) => {
+        if (typeof s.description === 'string' && s.description.trim().startsWith('【')) return true
+        const dir = s.resourceBase && s.resourceBase.kind === 'directory' ? s.resourceBase.path : null
+        if (typeof dir !== 'string' || dir === '') return false
+        const abs = resolve(dir)
+        return [dshSkillsRoot, modeSkillsRoot].filter(Boolean)
+          .some((root) => abs === root || abs.startsWith(root + sep))
+      }
+      /* include 指定时只检查这些技能（按参数描述语义）；省略时检查全部红队技能 */
+      const targets = only.length > 0
+        ? summaries.filter((s) => only.includes(s.name))
+        : summaries.filter(isRedteamSkill)
       /* 环境变量的真实来源有两处：进程环境 + $DSH_HOME/.env（dsh web 启动时加载的那份）。
          只看 process.env 会误判——用户明明把 FOFA_KEY 写进了 .env，面板却报"缺 key"。
          这里合并成一份：进程环境优先，.env 兜底（不覆盖已存在的值）。 */
@@ -778,7 +992,7 @@ export function apply(ctx, config = {}) {
         if (existsSync(envFile)) {
           const { readFileSync } = await import('node:fs')
           for (const line of readFileSync(envFile, 'utf8').split('\n')) {
-            const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line)
+            const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line)
             if (m === null) continue
             const key = m[1]
             const value = m[2].trim().replace(/^["']|["']$/g, '')
@@ -796,11 +1010,10 @@ export function apply(ctx, config = {}) {
         if (!rootsWith.has(x.name)) rootsWith.set(x.name, [])
         if (!rootsWith.get(x.name).includes(dir)) rootsWith.get(x.name).push(dir)
       }
-      /* checked = **全量**结论（每个技能都判一次）：ok / onboarding.complete 必须基于它，
-         否则带上 include 调用时，一台技能大面积坏掉的机器也会被判成"环境就绪"。
-         wanted 只用于后面的展示过滤，不再决定判定范围。 */
+      /* checked = 本次判定范围内的每个技能结论：省略 include 时是全部红队技能，
+         指定 include 时就是被点名的那几个（未知名字单独写进 include.unknown）。 */
       const checked = []
-      for (const summary of summaries) {
+      for (const summary of targets) {
         let def
         try { def = await skills.get(summary.name, skillLookup) } catch { def = undefined }
         const path = def && typeof def.path === 'string'
@@ -823,10 +1036,9 @@ export function apply(ctx, config = {}) {
               : n)),
         }))
       }
-      /* 全量结论（判定用） */
       const allBroken = checked.filter((s) => s.status === 'broken')
       const allAvailable = checked.filter((s) => s.status === 'available')
-      /* 展示子集（include 过滤后；不影响上面的判定） */
+      /* 展示子集（checked 已经按 include 过滤；这里保留 shape 兼容旧字段） */
       const shown = (x) => only.length === 0 || only.includes(x.name)
       const broken = allBroken.filter(shown)
       const available = allAvailable.filter(shown)
@@ -868,9 +1080,9 @@ export function apply(ctx, config = {}) {
         + '（本机落 VPS 私钥与 WebShell 马，扫描流量也从常用出口 IP 出去；演练完虚拟机可直接丢弃）。'
         + '首次开工时提醒用户一次即可。'
       const onboarding = {
-        /* 用**全量** broken 判定：带 include 调用时不能因为"我只看了这个技能"
-           就宣布环境已就绪（那正是引导闭环要防的"假装能跑"）。 */
-        complete: missing.length === 0 && allBroken.length === 0,
+        /* 判定范围与 checked 一致：省略 include 时是全部红队技能；
+           显式 include 只检查指定技能。include 写了不存在的名字不算就绪。 */
+        complete: unknownIncludes.length === 0 && checked.length > 0 && missing.length === 0 && allBroken.length === 0,
         runtime_hint: runtimeHint,
         first_run: !hasMarker,
         marker: { path: markerFile, exists: hasMarker },
@@ -885,7 +1097,11 @@ export function apply(ctx, config = {}) {
         missing,
       }
       let next
-      if (!hasMarker || missing.length > 0) {
+      if (unknownIncludes.length > 0) {
+        next = 'include 里这些技能不存在：' + unknownIncludes.join('、') + '。请用 <available_skills> 清单核对技能名后重试。'
+      } else if (checked.length === 0) {
+        next = '没有检查到任何红队技能：技能注册表可能没带上红队预设的技能根（scope 解析失败 / 预设未安装）。先确认红队预设正常，再重试 redteam_preflight。'
+      } else if (!hasMarker || missing.length > 0) {
         next = '首次使用/有缺口：加载技能 `redteam-setup`，把 onboarding.missing 的每一项**一次性列给用户**（要什么、为什么、给到哪）。'
           + '工具由用户自行准备，本插件不提供下载、安装脚本、安装链接或教程。'
           + toolkitHint + ' '
@@ -920,8 +1136,8 @@ export function apply(ctx, config = {}) {
         prompts = { error: error && error.message ? error.message : String(error) }
       }
       return JSON.stringify({
-        /* ok 同样按全量判定；include 只影响下面 broken/available 两个展示列表 */
-        ok: allBroken.length === 0 && missing.length === 0,
+        /* ok 基于本次 checked 范围；include 有未知技能名、或一项红队技能都没检查到时不算就绪 */
+        ok: unknownIncludes.length === 0 && checked.length > 0 && allBroken.length === 0 && missing.length === 0,
         /* include 里写了不存在的技能名：明确报出来，避免"查了个空气还 ok=true" */
         include: only.length > 0 ? { requested: only, unknown: unknownIncludes } : undefined,
         all_checked: { total: checked.length, broken: allBroken.length, available: allAvailable.length },
@@ -955,42 +1171,48 @@ export function apply(ctx, config = {}) {
         return JSON.stringify({ ok: false, error: '取不到会话 id：无法统计并发（请确认工具调用带着 agent 上下文）。' }, null, 2)
       }
       const live = await liveRunningChildren(ctx, owner)
-      const reserved = reservationList(owner)
-      /* 注册表里 running 的子会话已经包含正在跑的；预留是"刚占位还没出现在注册表"的那部分，
-         两者取较大值，避免重复计数又不会漏计 */
-      const used = Math.max(live.running, reserved.length)
-      const max = maxAgentsNow()
-      const free = Math.max(max - used, 0)
-      const base = {
-        ok: true, max, used, free,
-        running_from_registry: live.running,
-        running_labels: live.running_labels ?? [],
-        reservations: reserved,
-        registry_available: live.available,
-        registry_note: live.available ? undefined : live.error,
+      const max = maxAgentsNow(ctx)
+      /* 占用 = 注册表里直接在跑的子会话 + 尚未被 start 事件消费的预留。
+         不能取 max(running, reserved)：2 个在跑 + 3 条预留会被算成 3 而不是 5，直接超发。 */
+      const snapshot = () => {
+        const reserved = reservationList(owner)
+        const used = live.running + reserved.length
+        const free = Math.max(max - used, 0)
+        return {
+          ok: true, max, used, free,
+          running_from_registry: live.running,
+          running_labels: live.running_labels ?? [],
+          reservations: reserved,
+          registry_available: live.available,
+          registry_note: live.available ? undefined : live.error,
+        }
       }
       if (args.action === 'status') {
+        const base = snapshot()
         return JSON.stringify(Object.assign(base, {
-          hint: free === 0
+          hint: base.free === 0
             ? '名额已满：等现有智能体回报后再派（每次只派一个、按顺序推进是最稳的节奏）。'
-            : '还有 ' + free + ' 个名额。默认一个一个派；只有确实互不依赖的活才并行。',
+            : '还有 ' + base.free + ' 个名额。默认一个一个派；只有确实互不依赖的活才并行。',
         }), null, 2)
       }
       if (args.action === 'acquire') {
-        if (free <= 0) {
-          return JSON.stringify(Object.assign(base, {
+        const before = snapshot()
+        if (before.free <= 0) {
+          return JSON.stringify(Object.assign(before, {
             ok: false,
-            error: '并发已满（最多 ' + max + ' 个）：现在不能派新智能体。先等当前的在跑智能体回报，或先 release 掉已经结束的。',
+            error: '并发已满（最多 ' + before.max + ' 个）：现在不能派新智能体。先等当前的在跑智能体回报，或先 release 掉已经结束的。',
           }), null, 2)
         }
         const key = (typeof args.label === 'string' && args.label.trim() !== '' ? args.label.trim() : 'slot') + '#' + Date.now()
         addReservation(owner, key)
-        return JSON.stringify(Object.assign(base, { slot: key, used: used + 1, free: Math.max(max - used - 1, 0) }, {
+        const after = snapshot()
+        return JSON.stringify(Object.assign(after, { slot: key }, {
           hint: '已占位（' + key + '）。**派完之后要记得**：子智能体结束会自动释放；若你派活失败（比如工具报错），手动 redteam_agent_slot action=release key=' + key + ' 把它放掉。',
         }), null, 2)
       }
       const dropped = dropReservation(owner, typeof args.key === 'string' && args.key.trim() !== '' ? args.key.trim() : undefined)
-      return JSON.stringify(Object.assign(base, { ok: true, released: dropped, used: Math.max(used - (dropped ? 1 : 0), 0) }), null, 2)
+      const after = snapshot()
+      return JSON.stringify(Object.assign(after, { ok: true, released: dropped }), null, 2)
     },
   })))
 
@@ -1081,7 +1303,7 @@ export function apply(ctx, config = {}) {
 
   registerTool(withStructuredErrors(defineTool({
     name: 'redteam_batch',
-    description: '批量落库，减少逐条调用：kind=assets 批量资产（最多 500，复用 asset_add 的字段与去重）；kind=assess 批量评估（最多 200）；kind=vulns 批量漏洞（最多 200，带 request/response 自动存 HTTP 证据）。超出 scope 的条目会跳过并在 rejected 里说明。',
+    description: '批量落库，减少逐条调用：kind=assets 批量资产（最多 500，复用 asset_add 的字段与去重）；kind=assess 批量评估（最多 200）；kind=vulns 批量漏洞（最多 200，带 request/response 自动存 HTTP 证据）。超出 scope 的条目会跳过并在 rejected 里说明；被当前角色 profile 裁剪的写操作同样会被拒绝（不能从 batch 绕过）。',
     parameters: {
       engagement: { type: 'string' },
       kind: { type: 'string', required: true, enum: ['assets', 'assess', 'vulns'] },
@@ -1098,6 +1320,18 @@ export function apply(ctx, config = {}) {
       const items = Array.isArray(args.items) ? args.items : []
       const limit = kind === 'assets' ? 500 : 200
       if (items.length === 0 || items.length > limit) throw new Error('redteam_batch: items 数量必须在 1..' + limit)
+      /* batch 是单条写工具的批量入口，必须遵守同一份 profile 裁剪：
+         recon / internal-recon 等角色被裁掉的写操作，不能从 batch 绕过去。 */
+      const blockedByProfile = (toolName) => excluded !== undefined && excluded.has(toolName)
+      if (kind === 'assess' && blockedByProfile('redteam_asset_assess')) {
+        throw new Error('redteam_batch kind=assess 在当前角色配置下被裁剪（redteam_asset_assess 不可用）。')
+      }
+      if (kind === 'vulns' && blockedByProfile('redteam_vuln_add')) {
+        throw new Error('redteam_batch kind=vulns 在当前角色配置下被裁剪（redteam_vuln_add 不可用）。')
+      }
+      if (kind === 'assets' && blockedByProfile('redteam_asset_add')) {
+        throw new Error('redteam_batch kind=assets 在当前角色配置下被裁剪（redteam_asset_add 不可用）。')
+      }
       const rejected = []
       const results = []
       if (kind === 'assets') {
@@ -1128,7 +1362,7 @@ export function apply(ctx, config = {}) {
             const v = store.addVuln(id, { ...it, engagement: undefined, agent: agentOf(args), found_by_agent: it.found_by_agent || it.agent || 'vuln-scan' })
             let httpEvidenceId = null
             const request = typeof it.request === 'string' ? it.request.trim() : ''
-            if (request !== '') {
+            if (request !== '' && !blockedByProfile('redteam_http_evidence_add')) {
               try {
                 const ev = store.addHttpEvidence(id, { vuln_id: v.id, asset_id: it.asset_id, label: it.title, method: it.method || 'GET', url: it.target, request, response: it.response, captured_by: agentOf(args) })
                 httpEvidenceId = ev.id
@@ -1436,7 +1670,7 @@ export function apply(ctx, config = {}) {
     parameters: {
       engagement: { type: 'string' },
       agent: AGENT_PARAM,
-      path: { type: 'string', description: '图片在本机的路径（相对靶标目录或绝对路径）；与 data_base64 二选一' },
+      path: { type: 'string', description: '图片在本机的路径：只允许靶标目录或当前会话工作目录内的文件（相对路径按靶标目录解析）；与 data_base64 二选一' },
       data_base64: { type: 'string', description: '图片内容（base64，可带 data: 前缀）；截图工具没落盘时用这个' },
       label: { type: 'string', description: '图片说明，例如「域控 WEB-SHDC1 atexec 回显 nt authority\\system」' },
       kind: { type: 'string', description: 'screenshot（现场截图，默认）| card（由记录生成的证据摘录卡，报告里会标注）' },
@@ -1451,7 +1685,7 @@ export function apply(ctx, config = {}) {
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
       const id = resolveEngagement(store, exec, args.engagement)
-      const result = store.addShot(id, { ...args, engagement: undefined, agent: agentOf(args) })
+      const result = store.addShot(id, { ...args, engagement: undefined, agent: agentOf(args), source_roots: sourceRootsOf(ctx, exec) })
       return JSON.stringify({ ok: true, engagement: id, ...result }, null, 2)
     },
   })))
@@ -1580,6 +1814,7 @@ export function apply(ctx, config = {}) {
         tunnels: summary.tunnels.map((t) => ({
           id: t.id, kind: t.kind, listen: t.listen, entry: t.entry, reach: t.reach,
           entry_kind: t.entry_kind, legit: t.legit,
+          auth_mode: t.auth_mode, auth_ref: t.auth_ref, auth_required: t.auth_required, auth_status: t.auth_status,
           status: t.status, asset_ip: t.asset_ip, command: t.command, last_check: t.last_check, note: t.note,
         })),
         hint: '隧道 status=active 时可直接给扫描器用：-socks5 <listen> 或 --proxy socks5://<listen>；webshell status=online 时用对应客户端连接。'
@@ -1651,7 +1886,7 @@ export function apply(ctx, config = {}) {
     parameters: {
       engagement: { type: 'string' },
       agent: AGENT_PARAM,
-      kind: { type: 'string', required: true, description: 'suo5（首选，走 WebShell/HTTP）| socks5 | ssh-r | frp | chisel | other' },
+      kind: { type: 'string', required: true, enum: ['suo5', 'socks5', 'ssh-r', 'frp', 'chisel', 'other'], description: 'suo5（首选，走 WebShell/HTTP）| socks5 | ssh-r | frp | chisel | other' },
       listen: { type: 'string', required: true, description: '本地监听地址 host:port' },
       entry: { type: 'string', description: '入口：WebShell URL / 跳板机 / 命令' },
       reach: { type: 'string', description: '可达网段，例如 10.0.0.0/8' },
@@ -1693,7 +1928,7 @@ export function apply(ctx, config = {}) {
     parameters: {
       engagement: { type: 'string' },
       id: { type: 'number', required: true },
-      status: { type: 'string', description: 'active | down | closed | unknown' },
+      status: { type: 'string', enum: ['active', 'down', 'closed', 'unknown'], description: 'active | down | closed | unknown' },
       listen: { type: 'string' },
       reach: { type: 'string' },
       entry: { type: 'string', description: '入口：WebShell URL / 跳板机 / 命令' },
@@ -1946,7 +2181,7 @@ export function apply(ctx, config = {}) {
       }
       if (args.op === 'update') {
         const patch = {}
-        for (const k of ['access', 'files', 'privesc', 'web', 'db', 'lateral', 'credentials', 'blocked_reason']) {
+        for (const k of ['access', 'files', 'privesc', 'web', 'db', 'lateral', 'credentials', 'status', 'blocked_reason']) {
           if (args[k] !== undefined) patch[k] = args[k]
         }
         if (args.reason !== undefined && patch.blocked_reason === undefined) patch.blocked_reason = args.reason
@@ -2019,13 +2254,14 @@ export function apply(ctx, config = {}) {
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
       const id = resolveEngagement(store, exec, args.engagement)
-      assertBoundaryGate(args, args.code, store, id)
-      const pointRows = store.listScorePoints(id).items || []
-      const point = pointRows.find((p) => (args.point_id !== undefined && args.point_id !== null && Number(p.id) === Number(args.point_id))
-        || (args.point_name && String(p.name) === String(args.point_name))
-        || (args.code && String(p.code) === String(args.code)))
-      assertAccountAccess(store, id, args, point ? point.code : args.code)
-      const result = store.addScoreHit(id, { ...args, engagement: undefined })
+      /* 先按与 store.addScoreHit 完全一致的优先级解析出得分点，再用它的 code 做门槛校验；
+         落库时固定传解析后的 point_id，保证“校验的那条 = 落库的那条”。 */
+      const point = resolveScorePoint(store, id, args)
+      assertBoundaryGate(args, point.code, store, id)
+      assertAccountAccess(store, id, args, point.code)
+      const result = store.addScoreHit(id, {
+        ...args, engagement: undefined, point_id: point.id, code: undefined, point_name: undefined,
+      })
       let nextActions
       if (args.asset_id !== undefined && args.asset_id !== null) {
         try { nextActions = store.hostNextActions(id, { assetId: args.asset_id, limit: 3 }) } catch { /* 规划失败不影响记分 */ }
@@ -2188,7 +2424,7 @@ export function apply(ctx, config = {}) {
       description: { type: 'string', description: '这个文件做什么（一句话）' },
       evidence: { type: 'string', required: true, description: '有效性证据：实际打通的输出/回显/影响，或对应漏洞/证据 id' },
       content: { type: 'string', description: '文件内容（与 path 二选一）' },
-      path: { type: 'string', description: '已存在的文件路径（相对靶标目录或绝对路径），会复制进目标文件夹（与 content 二选一）' },
+      path: { type: 'string', description: '已存在的文件路径：只允许靶标目录、pocs/ 或当前会话工作目录内的文件（相对路径按靶标目录解析），会复制进目标文件夹（与 content 二选一）' },
       asset_id: { type: 'number' },
       vuln_id: { type: 'number' },
       created_by: { type: 'string' },
@@ -2196,7 +2432,7 @@ export function apply(ctx, config = {}) {
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
     async execute(args, exec) {
       const id = resolveEngagement(store, exec, args.engagement)
-      const result = store.addAttackFile(id, { ...args, engagement: undefined })
+      const result = store.addAttackFile(id, { ...args, engagement: undefined, source_roots: sourceRootsOf(ctx, exec) })
       return JSON.stringify({ ok: true, engagement: id, ...result }, null, 2)
     },
   })))
@@ -2266,10 +2502,10 @@ export function apply(ctx, config = {}) {
 
   registerTool(withStructuredErrors(defineTool({
     name: 'redteam_score_report',
-    description: '红队得分报告（四段式）：一、靶标单位资产证明（只列得分资产，附域名/标题/主机名/隧道/同段等归属证据与强弱）；二、得分汇总表（互联网资产权限 / 边界突破 / 内网资产权限）；三、账号密码凭据权限汇总表（同一顺序，凭据默认脱敏）；四、得分点复现（同一顺序，每条给最短报文/命令与缺口）。只收录"拿到了分"的成果，没得分的漏洞不进报告。需要交付报告时用这个，而不是 redteam_report。',
+    description: '红队得分报告（三段式）：一、靶标单位资产证明（只列得分资产，附域名/标题/主机名/隧道/同段等归属证据与强弱）；二、得分汇总表（互联网资产权限 / 边界突破 / 内网资产权限；表内列登录凭据与凭据，默认显示明文供本机交付）；三、得分点复现（同一顺序，每条给最短报文/命令与缺口）。只收录"拿到了分"的成果，没得分的漏洞不进报告。需要交付报告时用这个，而不是 redteam_report。',
     parameters: {
       engagement: { type: 'string' },
-      limit: { type: 'number', description: '最多多少项，默认 500' },
+      limit: { type: 'number', description: '返回的 items 列表上限（默认 500，最多 2000）；不影响统计、报告正文与 markdown 全文' },
       markdown: { type: 'boolean', description: 'true=返回 markdown 全文（默认 true）；false=只返回条目摘要' },
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
@@ -2390,7 +2626,7 @@ export function apply(ctx, config = {}) {
       description: { type: 'string', description: '这个 POC 干什么、原理要点、前提条件' },
       usage: { type: 'string', description: '用法：完整命令行示例 + 需要替换的参数' },
       content: { type: 'string', description: '正文：脚本/POC 源码、原始请求包、nuclei 模板、调用步骤' },
-      path: { type: 'string', description: '也可以给本机已有文件路径（相对 pocs/ 或绝对路径），由知识库读取正文' },
+      path: { type: 'string', description: '也可以给本机已有文件路径：只允许 pocs/、当前会话工作目录或本会话绑定靶标目录内（相对路径按 pocs/ 解析），由知识库读取正文' },
       filename: { type: 'string', description: '正文落盘文件名，默认按语言给（poc.py / poc.sh / poc.yaml…）' },
       verified: { type: 'boolean', description: '是否已实测验证（**只有在真实目标上验证过的才填 true**）' },
       verified_note: { type: 'string', description: '验证证据：在哪台目标、什么回显/结果、是否需要认证' },
@@ -2401,10 +2637,23 @@ export function apply(ctx, config = {}) {
       created_by: { type: 'string', description: '哪个角色/智能体沉淀的' },
     },
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
-    async execute(args) {
+    async execute(args, exec) {
       /* engagement 这个参数名在本工具里表示"来源靶标"，不是"作用在哪个靶标"，
          所以不能走 resolveEngagement；只做名称补全，把 id 与中文名都记下来便于面板归类。 */
       const payload = Object.assign({}, args)
+      /* 源文件只允许来自 pocs/、当前会话工作目录、或本会话已绑定靶标目录 */
+      const roots = sourceRootsOf(ctx, exec)
+      try {
+        const { rootId, sessionId, chain } = bindingKeyOf(exec)
+        let boundId
+        for (const key of [rootId, sessionId, ...(chain || [])]) {
+          if (key === undefined || key === null) continue
+          const b = bindings.get(key)
+          if (typeof b === 'string' && b !== '') { boundId = b; break }
+        }
+        if (boundId !== undefined && typeof store.dirOf === 'function') roots.push(store.dirOf(boundId))
+      } catch { /* 仅额外放宽当前靶标目录，失败不影响默认根 */ }
+      payload.source_roots = roots
       if (typeof args.engagement === 'string' && args.engagement.trim() !== '') {
         const wanted = args.engagement.trim()
         const hit = store.listEngagements().find((e) => e.id === wanted || String(e.name) === wanted || String(e.name).includes(wanted))

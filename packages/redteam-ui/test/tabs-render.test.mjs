@@ -228,14 +228,10 @@ let panelRender = null
     每个都打上 __rtKey：渲染树里按它认实例，保证 hooks 跨渲染保留。 */
 const slotRenders = new Map()
 const markRender = (id, render) => {
-  /* 把 DSH 注入的标准 props（session 作用域里的 sessionId 等）透传给占用者：
-     真机里是框架做的（client-runner 的 standardProps 目录里就列着 `sessionId: SessionId`），
-     替身里得自己补 —— 否则"会话作用域的开关收不到 sessionId"，跟随逻辑根本测不到。 */
-  const marked = (props) => {
-    const el = render(props)
-    if (props === undefined || props === null || !el || el.__el !== true) return el
-    return Object.assign({}, el, { props: Object.assign({}, el.props, props) })
-  }
+  /* 与真机一致：槽位渲染函数会收到 DSH 注入的标准 props（session 作用域里的 sessionId 等），
+     占用者必须自己把 props 传给组件。替身里不再替它补 props —— 这样"槽位把 props 丢了"
+     会被会话跟随用例直接抓到，而不是被测试桩掩盖。 */
+  const marked = (props) => render(props)
   marked.__rtKey = 'slot:' + id
   return marked
 }
